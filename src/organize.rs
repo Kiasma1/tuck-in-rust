@@ -45,15 +45,17 @@ impl Outcome {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-struct Stamp {
+pub(super) struct Stamp {
     created: Option<SystemTime>,
     modified: Option<SystemTime>,
     len: u64,
     directory: bool,
 }
 fn stamp(p: &Path) -> Option<Stamp> {
-    let m = fs::symlink_metadata(p).ok()?;
-    if library::is_link(&m) {
+    metadata_stamp(&fs::symlink_metadata(p).ok()?)
+}
+pub(super) fn metadata_stamp(m: &fs::Metadata) -> Option<Stamp> {
+    if library::is_link(m) {
         return None;
     }
     Some(Stamp {
@@ -112,13 +114,7 @@ impl Sources {
                 .as_ref()
                 .ok_or_else(|| "无法定位桌面目录".to_owned())
                 .and_then(|path| {
-                    library::scan_desktop(
-                        path,
-                        self.skip,
-                        &lib.root,
-                        &self.data,
-                        self.exe.as_deref(),
-                    )
+                    library::scan_desktop(path, self.skip, lib, &self.data, self.exe.as_deref())
                 });
             let entries = entries.unwrap_or_else(|reason| {
                 vec![DesktopEntry {

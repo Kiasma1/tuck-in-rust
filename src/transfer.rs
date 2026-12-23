@@ -4,12 +4,17 @@ use super::*;
 use std::{collections::HashSet, io::Write, time::UNIX_EPOCH};
 
 const SETTLED: u8 = u8::MAX;
+const MAX_ATTEMPTS: u8 = 4;
 
 fn key(path: &Path) -> PathBuf {
     PathBuf::from(path.to_string_lossy().replace('/', "\\").to_lowercase())
 }
 
 impl Watch {
+    fn settle(&mut self, path: &Path) {
+        self.known.insert(key(path), (0, 0, SETTLED));
+    }
+
     fn observe(&mut self, current: Vec<(PathBuf, u64, u64)>) -> Vec<PathBuf> {
         let mut fresh = Vec::new();
         let mut next = HashMap::with_capacity(current.len());
@@ -18,13 +23,14 @@ impl Watch {
             let state = match self.known.get(&name).copied() {
                 _ if !self.ready => SETTLED,
                 Some((_, _, SETTLED)) => SETTLED,
-                Some((n, t, attempts)) if (n, t) == (size, changed) => {
-                    if attempts >= 1 {
+                // 0 is the first sighting. After two matching polls we can
+                // try a transfer. Only success settles the name; failures
+                // use at most four attempts per unchanged file version.
+                Some((n, t, polls)) if (n, t) == (size, changed) => {
+                    if (1..=MAX_ATTEMPTS).contains(&polls) {
                         fresh.push(path);
-                        SETTLED
-                    } else {
-                        attempts + 1
                     }
+                    (polls + 1).min(MAX_ATTEMPTS + 1)
                 }
                 _ => 0,
             };
@@ -105,20 +111,10 @@ fn apply_import(
     ));
     Portable::capture(prefs, lib).create(&backup)?;
     let mut after = lib.clone();
-    after.tags = data.tags;
+    after.merge_import_tags(data.tags);
     after.mappings = data.mappings;
-    // Keep a local tag if removing it would orphan already collected files.
-    for tag in &lib.tags {
-        if lib.items.iter().any(|i| i.tag == tag.name)
-            && !after.tags.iter().any(|t| t.name == tag.name)
-        {
-            after.tags.push(tag.clone());
-        }
-    }
     after.save()?;
-    let result = library::atomic_write(&dir.join("settings.json"), |out| {
-        Ok(serde_json::to_writer_pretty(out, &data.prefs)?)
-    });
+    let result = data.prefs.write(dir);
     if let Err(err) = result {
         lib.save().map_err(|undo| {
             format!(
@@ -160,7 +156,7 @@ impl App {
         library::scan_desktop(
             desktop,
             self.prefs.skip,
-            &self.library.root,
+            &self.library,
             &self.dir,
             std::env::current_exe().ok().as_deref(),
         )
@@ -173,7 +169,7 @@ impl App {
 
     pub(super) fn watch_restored(&mut self, p: &Path) {
         if self.prefs.watch {
-            self.watch.known.insert(key(p), (0, 0, SETTLED));
+            self.watch.settle(p);
         }
     }
 
@@ -285,7 +281,7 @@ mod tests {
         let restored = PathBuf::from("restored.txt");
         let new = PathBuf::from("new.txt");
         assert!(watch.observe(vec![(old.clone(), 0, 0)]).is_empty());
-        watch.known.insert(key(&restored), (0, 0, SETTLED));
+        watch.settle(&restored);
         for n in 0..5 {
             let arrivals = watch.observe(vec![
                 (old.clone(), n, n),
@@ -294,10 +290,70 @@ mod tests {
             ]);
             if n == 3 {
                 assert_eq!(arrivals, vec![new.clone()]);
+                watch.settle(&new);
             } else {
                 assert!(arrivals.is_empty());
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watcher_retries_a_locked_file_and_stops_after_success() {
+        use std::os::windows::fs::OpenOptionsExt;
+        library::tests::fixture(|base| {
+            let mut lib = Library::load(&base.join("cfg"), &base.join("vault"));
+            let mut watch = Watch::default();
+            assert!(watch.observe(vec![]).is_empty());
+            let file = base.join("locked.txt");
+            fs::write(&file, b"test").unwrap();
+            let snapshot = || vec![(file.clone(), 4, 1)];
+            let lock = fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(&file)
+                .unwrap();
+            for _ in 0..2 {
+                assert!(watch.observe(snapshot()).is_empty());
+            }
+            assert_eq!(watch.observe(snapshot()), std::slice::from_ref(&file));
+            assert!(lib.collect(&file, None, false, false).is_err());
+            assert!(lib.items.is_empty() && file.exists());
+            drop(lock);
+            assert_eq!(watch.observe(snapshot()), std::slice::from_ref(&file));
+            let dest = lib.collect(&file, None, false, false).unwrap();
+            watch.settle(&file);
+            assert_eq!(fs::read(dest).unwrap(), b"test");
+            assert_eq!(lib.items.len(), 1);
+            assert!(!file.exists());
+        });
+    }
+
+    #[test]
+    fn watcher_bounds_failures_per_version_without_repeating_successful_copies() {
+        let mut watch = Watch::default();
+        watch.observe(vec![]);
+        let copied = PathBuf::from("copied.txt");
+        let busy = PathBuf::from("busy.txt");
+        let snapshot = |time| vec![(copied.clone(), 10, 1), (busy.clone(), 10, time)];
+        for _ in 0..2 {
+            assert!(watch.observe(snapshot(1)).is_empty());
+        }
+        assert_eq!(watch.observe(snapshot(1)), [copied.clone(), busy.clone()]);
+        watch.settle(&copied);
+        for _ in 1..MAX_ATTEMPTS {
+            assert_eq!(watch.observe(snapshot(1)), std::slice::from_ref(&busy));
+        }
+        for _ in 0..10 {
+            assert!(watch.observe(snapshot(1)).is_empty());
+        }
+        // A changed file must stabilize again before receiving a new attempt budget.
+        for _ in 0..2 {
+            assert!(watch.observe(snapshot(2)).is_empty());
+        }
+        assert_eq!(watch.observe(snapshot(2)), std::slice::from_ref(&busy));
+        watch.settle(&busy);
+        assert!(watch.observe(snapshot(2)).is_empty());
     }
 
     #[test]
@@ -320,7 +376,7 @@ mod tests {
                         settled = true;
                     }
                     if step == 3 {
-                        watch.known.insert(key(&file), (0, 0, SETTLED));
+                        watch.settle(&file);
                     }
                     history.push(stamp);
                 }
@@ -331,10 +387,61 @@ mod tests {
                     vec![(file.clone(), stamp, stamp)]
                 });
                 assert_eq!(observed.len(), usize::from(should_emit));
+                if should_emit {
+                    watch.settle(&file);
+                }
                 settled |= should_emit;
             }
         }
     }
+    #[test]
+    fn imported_settings_roundtrip_keeps_inactive_labels_and_restore_paths() {
+        library::tests::fixture(|base| {
+            let first = base.join("first");
+            let second = base.join("second");
+            let config = base.join("cfg");
+            let mut prefs = Prefs::default();
+            let mut lib = Library::load(&config, &first);
+            let mut portable = Portable::capture(&prefs, &lib);
+            for name in ["Work", "Notes"] {
+                lib.set_tag(
+                    None,
+                    Some(Tag {
+                        name: name.into(),
+                        ..Tag::default()
+                    }),
+                )
+                .unwrap();
+            }
+            let original = base.join("document.pdf");
+            fs::write(&original, b"keep").unwrap();
+            let dest = lib.collect(&original, Some("Work"), false, false).unwrap();
+            let note = base.join("note.txt");
+            fs::write(&note, b"keep").unwrap();
+            lib.tag_reference(&note, "Notes").unwrap();
+            lib.change_root(&second).unwrap();
+            portable.tags.push(Tag {
+                name: "notes".into(),
+                ..Tag::default()
+            });
+            let export = base.join("incoming.json");
+            portable.create(&export).unwrap();
+            let incoming = Portable::read(&export, &prefs).unwrap();
+            let backup = apply_import(&config, &mut lib, &mut prefs, incoming).unwrap();
+            assert!(backup.is_file() && lib.items.is_empty());
+            let mut lib = Library::load(&config, &second);
+            lib.change_root(&first).unwrap();
+            assert!(lib.tags.iter().any(|t| t.name == "Work"));
+            assert!(lib.items.iter().any(|i| i.path == dest && i.tag == "Work"));
+            assert!(lib.items.iter().any(|i| i.path == note && i.tag == "notes"));
+            let exported = base.join("roundtrip.json");
+            Portable::capture(&prefs, &lib).create(&exported).unwrap();
+            Portable::read(&exported, &prefs).unwrap();
+            assert_eq!(lib.restore(&dest).unwrap(), original);
+            assert_eq!(fs::read(original).unwrap(), b"keep");
+        });
+    }
+
     #[test]
     fn import_backs_up_without_activating_automation_or_replacing_data() {
         library::tests::fixture(|base| {

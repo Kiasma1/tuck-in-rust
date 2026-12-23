@@ -62,9 +62,7 @@ impl Stamp {
         use windows_sys::Win32::{
             Foundation::HANDLE,
             Storage::FileSystem::{
-                FileBasicInfo, FileIdInfo, GetFileInformationByHandle,
-                GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
-                FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+                FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES,
             },
         };
 
@@ -80,38 +78,16 @@ impl Stamp {
         }
         let handle: HANDLE = file.as_raw_handle();
         let mut basic = FILE_BASIC_INFO::default();
-        let mut id = FILE_ID_INFO::default();
-        // The stack buffers match their information classes and remain live
-        // for the two synchronous kernel calls.
-        let (basic_ok, id_ok) = unsafe {
-            (
-                GetFileInformationByHandleEx(
-                    handle,
-                    FileBasicInfo,
-                    std::ptr::from_mut(&mut basic).cast(),
-                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-                ) != 0,
-                GetFileInformationByHandleEx(
-                    handle,
-                    FileIdInfo,
-                    std::ptr::from_mut(&mut id).cast(),
-                    std::mem::size_of::<FILE_ID_INFO>() as u32,
-                ) != 0,
-            )
+        // The output buffer matches FileBasicInfo and remains live for this call.
+        let basic_ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                std::ptr::from_mut(&mut basic).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            ) != 0
         };
-        let file_id = if id_ok && id.FileId.Identifier != [0; 16] {
-            Some((id.VolumeSerialNumber, id.FileId.Identifier))
-        } else {
-            let mut legacy = BY_HANDLE_FILE_INFORMATION::default();
-            // The file handle and output buffer remain live for this call.
-            let ok = unsafe { GetFileInformationByHandle(handle, &mut legacy) } != 0;
-            let index = (u64::from(legacy.nFileIndexHigh) << 32) | u64::from(legacy.nFileIndexLow);
-            (ok && index != 0).then(|| {
-                let mut identifier = [0; 16];
-                identifier[..8].copy_from_slice(&index.to_le_bytes());
-                (u64::from(legacy.dwVolumeSerialNumber), identifier)
-            })
-        };
+        let file_id = crate::platform::file_id(&file);
         Some(Self {
             size: meta.len(),
             written: meta.last_write_time(),

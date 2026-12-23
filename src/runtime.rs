@@ -111,7 +111,7 @@ impl App {
                 20 => self
                     .recycling
                     .as_ref()
-                    .is_some_and(|paths| paths.len() == 1 && preview::html(&paths[0])),
+                    .is_some_and(|draft| draft.paths.len() == 1 && preview::html(&draft.paths[0])),
                 21 => {
                     self.recycling.is_none()
                         && self

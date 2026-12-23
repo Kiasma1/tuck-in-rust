@@ -77,6 +77,60 @@ impl Default for Prefs {
     }
 }
 impl Prefs {
+    fn write(&self, dir: &Path) -> std::io::Result<()> {
+        library::atomic_write(&dir.join("settings.json"), |out| {
+            Ok(serde_json::to_writer_pretty(out, self)?)
+        })
+    }
+
+    // Only a missing file is a first launch. Never turn a failed read into Move.
+    fn load(dir: &Path, confirm_reset: impl FnOnce(&str) -> bool) -> Result<Option<Self>, String> {
+        use std::io::Write;
+        let path = dir.join("settings.json");
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(Self::default())),
+            Err(e) => {
+                return Err(format!(
+                    "无法读取 {}，请检查访问权限后重新启动。{e}",
+                    path.display()
+                ))
+            }
+        };
+        let error = match serde_json::from_slice(&bytes) {
+            Ok(prefs) => return Ok(Some(prefs)),
+            Err(e) => e,
+        };
+        let backup = dir.join(format!(
+            "settings-error-{}.json",
+            chrono::Local::now().format("%Y%m%d-%H%M%S-%f")
+        ));
+        let message = format!(
+            "设置文件损坏，无法确认原收纳方式。\n\n确定后将备份原文件并恢复默认设置，收纳方式改为「复制」，关闭自动收纳。文件和标签保持原样。取消将退出且保留原设置。\n\n备份位置  {}\n{error}",
+            backup.display()
+        );
+        if !confirm_reset(&message) {
+            return Ok(None);
+        }
+        let mut out = fs::File::create_new(&backup)
+            .map_err(|e| format!("备份设置失败，原设置未修改。{e}"))?;
+        out.write_all(&bytes)
+            .and_then(|()| out.sync_all())
+            .map_err(|e| format!("无法完整备份，原设置未修改。{e}"))?;
+        drop(out);
+        if fs::read(&path).ok().as_deref() != Some(&bytes) {
+            return Err("设置文件已变化，请重新启动后再试".into());
+        }
+        let prefs = Self {
+            copy: true,
+            ..Self::default()
+        };
+        prefs
+            .write(dir)
+            .map_err(|e| format!("设置未恢复，原文件已备份到 {}。{e}", backup.display()))?;
+        Ok(Some(prefs))
+    }
+
     fn validate(&mut self) {
         self.lang = self.lang.min(7);
         self.edge = self.edge.min(2);
@@ -153,7 +207,7 @@ struct App {
     drag_tag: Option<usize>,
     drop_tag: Option<String>,
     drop_folder: Option<PathBuf>,
-    recycling: Option<Vec<PathBuf>>,
+    recycling: Option<dialogs::RecycleDraft>,
     new_folder: Option<dialogs::FolderDraft>,
     drag_finished: bool,
     settings: bool,
@@ -199,10 +253,26 @@ fn main() -> eframe::Result {
             .join("TuckInRust")
     };
     fs::create_dir_all(&dir).expect("create app data");
-    let mut prefs: Prefs = fs::read(dir.join("settings.json"))
-        .ok()
-        .and_then(|s| serde_json::from_slice(&s).ok())
-        .unwrap_or_default();
+    let mut prefs = match Prefs::load(&dir, |message| {
+        rfd::MessageDialog::new()
+            .set_title("Tuck In · 恢复设置")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_description(message)
+            .set_buttons(rfd::MessageButtons::OkCancel)
+            .show()
+            == rfd::MessageDialogResult::Ok
+    }) {
+        Ok(Some(prefs)) => prefs,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            rfd::MessageDialog::new()
+                .set_title("Tuck In · 无法加载设置")
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(error)
+                .show();
+            return Ok(());
+        }
+    };
     prefs.validate();
     if check.is_some() {
         prefs = Prefs {
@@ -487,9 +557,7 @@ impl App {
         if self.shot.is_some() {
             return;
         }
-        if let Err(e) = library::atomic_write(&self.dir.join("settings.json"), |out| {
-            Ok(serde_json::to_writer_pretty(out, &self.prefs)?)
-        }) {
+        if let Err(e) = self.prefs.write(&self.dir) {
             self.notify(e)
         }
     }
@@ -861,9 +929,74 @@ impl App {
         }
     }
 }
+
 fn leaf(p: &Path) -> String {
     p.file_name()
         .unwrap_or(p.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod prefs_tests {
+    use super::*;
+
+    #[test]
+    fn first_launch_and_saved_copy_are_distinct_from_read_errors() {
+        library::tests::fixture(|dir| {
+            let unexpected = |_: &str| panic!("unexpected recovery prompt");
+            assert!(!Prefs::load(dir, unexpected).unwrap().unwrap().copy);
+            let saved = Prefs {
+                copy: true,
+                watch: true,
+                ..Prefs::default()
+            };
+            saved.write(dir).unwrap();
+            assert_eq!(Prefs::load(dir, unexpected).unwrap().unwrap(), saved);
+            let other = dir.join("unreadable");
+            fs::create_dir_all(other.join("settings.json")).unwrap();
+            assert!(Prefs::load(&other, unexpected).is_err());
+            assert!(other.join("settings.json").is_dir());
+        });
+    }
+
+    #[test]
+    fn corrupt_settings_need_consent_and_a_backup_before_recovery() {
+        library::tests::fixture(|dir| {
+            let path = dir.join("settings.json");
+            let broken = br#"{"copy":true,"watch":"#;
+            fs::write(&path, broken).unwrap();
+            assert!(Prefs::load(dir, |_| false).unwrap().is_none());
+            assert_eq!(fs::read(&path).unwrap(), broken);
+            assert_eq!(dir.read_dir().unwrap().count(), 1);
+            let restored = Prefs::load(dir, |_| true).unwrap().unwrap();
+            assert!(restored.copy && !restored.watch);
+            assert_eq!(Prefs::load(dir, |_| panic!()).unwrap().unwrap(), restored);
+            let backup = dir
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .find(|f| {
+                    f.file_name()
+                        .to_string_lossy()
+                        .starts_with("settings-error-")
+                })
+                .unwrap();
+            assert_eq!(fs::read(backup.path()).unwrap(), broken);
+        });
+    }
+
+    #[test]
+    fn recovery_never_overwrites_settings_replaced_during_the_prompt() {
+        library::tests::fixture(|dir| {
+            let path = dir.join("settings.json");
+            fs::write(&path, b"broken").unwrap();
+            let result = Prefs::load(dir, |_| {
+                fs::write(&path, b"{}").unwrap();
+                true
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(path).unwrap(), b"{}");
+        });
+    }
 }

@@ -215,17 +215,26 @@ fn resolved_guard(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
+fn protected_entry(entry: &Path, guard: &Path, contents: bool) -> bool {
+    same_or_child(guard, entry) || (contents && same_or_child(entry, guard))
+}
+
 pub fn scan_desktop(
     dir: &Path,
     skip: bool,
-    root: &Path,
+    lib: &Library,
     data: &Path,
     exe: Option<&Path>,
 ) -> Result<Vec<DesktopEntry>, String> {
     let mut protected = vec![
-        (root, true, "收纳目录、其内容或上级目录"),
+        (lib.root.as_path(), true, "收纳目录、其内容或上级目录"),
         (data, false, "应用数据目录或其上级目录"),
     ];
+    protected.extend(
+        lib.vaults
+            .keys()
+            .map(|root| (root.as_path(), true, "其他收纳目录、其内容或上级目录")),
+    );
     if let Some(exe) = exe {
         protected.push((exe, false, "正在运行的程序或其上级目录"));
     }
@@ -238,10 +247,8 @@ pub fn scan_desktop(
     scan_entries(dir, skip, |path| {
         let actual = resolved.join(path.file_name()?);
         guards.iter().find_map(|(target, real, contents, label)| {
-            let overlaps = |entry: &Path, guard: &Path| {
-                same_or_child(guard, entry) || (*contents && same_or_child(entry, guard))
-            };
-            (overlaps(path, target) || overlaps(&actual, real)).then_some(*label)
+            (protected_entry(path, target, *contents) || protected_entry(&actual, real, *contents))
+                .then_some(*label)
         })
     })
 }
@@ -747,6 +754,13 @@ impl Library {
         }
         let source = fs::canonicalize(&src).map_err(|e| e.to_string())?;
         let config = self.data_root();
+        // A previous scan or a direct drop may predate a vault switch.
+        if self.vaults.keys().any(|root| {
+            protected_entry(&src, root, true)
+                || protected_entry(&source, &resolved_guard(root), true)
+        }) {
+            return Err("不能收纳其他收纳目录、其内容或上级目录".into());
+        }
         if same_or_child(&self.root, &src)
             || same_or_child(&config, &source)
             || source.parent() == Some(&config)
@@ -1097,6 +1111,43 @@ impl Library {
             .position(|i| i.path == path)
             .ok_or("找不到收纳记录")?;
         self.edit(|lib| lib.items[index].tag = tag.to_owned())
+    }
+
+    // The tag list is shared. Keep referenced local rules in their original
+    // order after imported rules, and use one spelling in every vault.
+    pub(crate) fn merge_import_tags(&mut self, mut tags: Vec<Tag>) {
+        let used: std::collections::HashSet<_> = self
+            .items
+            .iter()
+            .chain(self.vaults.values().flat_map(|v| &v.items))
+            .map(|item| item.tag.as_str())
+            .collect();
+        let mut names: HashMap<_, _> = tags
+            .iter()
+            .map(|tag| (tag.name.to_lowercase(), tag.name.clone()))
+            .collect();
+        for tag in self
+            .tags
+            .drain(..)
+            .filter(|t| used.contains(t.name.as_str()))
+        {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                names.entry(tag.name.to_lowercase())
+            {
+                entry.insert(tag.name.clone());
+                tags.push(tag);
+            }
+        }
+        for item in self
+            .items
+            .iter_mut()
+            .chain(self.vaults.values_mut().flat_map(|v| &mut v.items))
+        {
+            if let Some(name) = names.get(&item.tag.to_lowercase()) {
+                name.clone_into(&mut item.tag);
+            }
+        }
+        self.tags = tags;
     }
 
     // Store the rule and its references in one commit, including inactive vaults.
@@ -1496,7 +1547,7 @@ pub(crate) mod tests {
     #[test]
     fn desktop_scans_keep_identical_names_separate_and_explain_skips() {
         fixture(|base| {
-            let root = base.join("vault");
+            let lib = Library::load(base, &base.join("vault"));
             let personal = base.join("personal");
             let shared = base.join("shared");
             for dir in [&personal, &shared] {
@@ -1507,7 +1558,7 @@ pub(crate) mod tests {
             for name in [".hidden", "~$foo.docx", "file.crdownload", "desktop.ini"] {
                 fs::write(personal.join(name), b"sample").unwrap();
             }
-            let entries = scan_desktop(&personal, false, &root, base, None).unwrap();
+            let entries = scan_desktop(&personal, false, &lib, base, None).unwrap();
             assert_eq!(entries.len(), 5);
             let folder = find_desktop_entry(&entries, "folder");
             assert!(folder.is_dir && folder.reason.is_none());
@@ -1517,11 +1568,11 @@ pub(crate) mod tests {
             for name in [".hidden", "~$foo.docx", "file.crdownload"] {
                 assert!(find_desktop_entry(&entries, name).reason.is_some());
             }
-            let public = scan_desktop(&shared, false, &root, base, None).unwrap();
+            let public = scan_desktop(&shared, false, &lib, base, None).unwrap();
             assert_eq!(public.len(), 1);
             assert_eq!(public[0].path, shared.join("shared.LNK"));
             assert!(public[0].reason.is_none());
-            let filtered = scan_desktop(&shared, true, &root, base, None).unwrap();
+            let filtered = scan_desktop(&shared, true, &lib, base, None).unwrap();
             assert!(filtered[0].reason.as_deref().unwrap().contains("快捷方式"));
             assert_eq!(
                 desktop_candidates(&personal, true),
@@ -1543,16 +1594,18 @@ pub(crate) mod tests {
             let exe = desktop.join("bin").join("sample.exe");
             fs::create_dir(&data).unwrap();
             fs::write(&exe, b"example").unwrap();
-            let entries = scan_desktop(&desktop, false, &root, &data, Some(&exe)).unwrap();
+            let mut lib = Library::load(&data, &root);
+            let entries = scan_desktop(&desktop, false, &lib, &data, Some(&exe)).unwrap();
             for name in ["bin", "state", "vault"] {
                 assert!(find_desktop_entry(&entries, name).reason.is_some());
             }
             assert!(find_desktop_entry(&entries, "vault-sibling")
                 .reason
                 .is_none());
-            let bin = scan_desktop(&desktop.join("bin"), false, &root, &data, Some(&exe)).unwrap();
+            let bin = scan_desktop(&desktop.join("bin"), false, &lib, &data, Some(&exe)).unwrap();
             assert!(find_desktop_entry(&bin, "sample.exe").reason.is_some());
-            let inside = scan_desktop(&desktop, false, &desktop, &data, None).unwrap();
+            lib.root = desktop.clone();
+            let inside = scan_desktop(&desktop, false, &lib, &data, None).unwrap();
             assert!(inside.iter().all(|item| item.reason.is_some()));
             assert!(!root.exists());
         });
@@ -1564,8 +1617,9 @@ pub(crate) mod tests {
             let missing = base.join("missing");
             let file = base.join("file");
             fs::write(&file, b"sample").unwrap();
+            let lib = Library::load(base, base);
             for path in [&missing, &file] {
-                let error = scan_desktop(path, false, base, base, None).unwrap_err();
+                let error = scan_desktop(path, false, &lib, base, None).unwrap_err();
                 assert!(error.contains(&path.display().to_string()));
             }
             let item =
@@ -1589,7 +1643,8 @@ pub(crate) mod tests {
                 .attributes(FILE_ATTRIBUTE_HIDDEN)
                 .open(dir.join("hidden.txt"))
                 .unwrap();
-            let entries = scan_desktop(&dir, false, &base.join("vault"), base, None).unwrap();
+            let lib = Library::load(base, &base.join("vault"));
+            let entries = scan_desktop(&dir, false, &lib, base, None).unwrap();
             assert_eq!(entries[0].reason.as_deref(), Some("隐藏项目"));
             assert!(desktop_candidates(&dir, false).is_empty());
         });
@@ -1748,6 +1803,51 @@ pub(crate) mod tests {
                 assert_eq!(fs::read(config).unwrap(), b"config");
                 assert_eq!(fs::read(source).unwrap(), b"user");
             }
+        });
+    }
+
+    #[test]
+    fn import_keeps_used_rules_in_order_and_unifies_case_across_vaults() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let first = base.join("first");
+            let mut lib = Library::load(&cfg, &first);
+            let tag = |name: &str| Tag {
+                name: name.into(),
+                color: [20, 50, 70],
+                extensions: vec![".pdf".into()],
+            };
+            for name in ["Work", "旧资料", "unused", "新资料"] {
+                lib.set_tag(None, Some(tag(name))).unwrap();
+            }
+            let src = base.join("note.pdf");
+            fs::write(&src, b"keep").unwrap();
+            let moved = lib.collect(&src, Some("Work"), false, false).unwrap();
+            let other = base.join("other.pdf");
+            fs::write(&other, b"other").unwrap();
+            lib.tag_reference(&other, "旧资料").unwrap();
+            lib.change_root(&base.join("second")).unwrap();
+            lib.tag_reference(&other, "新资料").unwrap();
+            let mut incoming = tag("work");
+            incoming.extensions = vec![".log".into()];
+            lib.merge_import_tags(vec![incoming]);
+            assert!(lib
+                .tags
+                .iter()
+                .map(|t| t.name.as_str())
+                .eq(["work", "旧资料", "新资料"]));
+            assert_eq!(lib.classify(&other, false), "旧资料");
+            assert_eq!(lib.items[0].tag, "新资料");
+            lib.save().unwrap();
+            let mut lib = Library::load(&cfg, &first);
+            lib.change_root(&first).unwrap();
+            assert!(lib.items.iter().any(|i| i.path == moved && i.tag == "work"));
+            assert!(lib
+                .items
+                .iter()
+                .any(|i| i.path == other && i.tag == "旧资料"));
+            assert_eq!(lib.restore(&moved).unwrap(), src);
+            assert_eq!(fs::read(src).unwrap(), b"keep");
         });
     }
 

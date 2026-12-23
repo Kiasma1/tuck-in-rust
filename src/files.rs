@@ -99,7 +99,7 @@ pub struct Files {
     query: String,
     status: String,
     selected: HashSet<PathBuf>,
-    anchor: Option<usize>,
+    anchor: Option<PathBuf>,
     mark: Option<(Pos2, HashSet<PathBuf>)>,
     drag_paths: Vec<PathBuf>,
     target: Option<String>,
@@ -649,21 +649,31 @@ impl Files {
             || self.mark.is_some()
             || self.dragging()
     }
+    fn anchor_index(&self, items: &[&Item]) -> Option<usize> {
+        let path = self.anchor.as_ref()?;
+        items.iter().position(|it| &it.path == path)
+    }
     fn selection(&mut self, index: usize, items: &[&Item], mods: Modifiers) {
         let p = &items[index].path;
         if !mods.command && !mods.ctrl {
             self.selected.clear()
         }
         if mods.shift {
-            let a = self.anchor.unwrap_or(index).min(items.len() - 1);
+            let a = self.anchor_index(items).unwrap_or(index);
+            self.anchor = Some(items[a].path.clone());
             for ent in &items[a.min(index)..=a.max(index)] {
                 self.selected.insert(ent.path.clone());
             }
-        } else {
-            self.anchor = Some(index);
-            if !self.selected.remove(p) {
-                self.selected.insert(p.clone());
+        } else if self.selected.remove(p) {
+            if self.anchor.as_ref() == Some(p) {
+                self.anchor = items
+                    .iter()
+                    .find(|i| self.selected.contains(&i.path))
+                    .map(|i| i.path.clone());
             }
+        } else {
+            self.anchor = Some(p.clone());
+            self.selected.insert(p.clone());
         }
     }
     fn show_menu(&mut self, file: &Item, at: Pos2, tags: bool) {
@@ -1381,6 +1391,13 @@ impl Files {
             let valid: HashSet<_> = sorted.iter().map(|i| &i.path).collect();
             self.selected.retain(|p| valid.contains(p));
         }
+        if self
+            .anchor
+            .as_ref()
+            .is_some_and(|p| !self.selected.contains(p))
+        {
+            self.anchor = None;
+        }
         if search && !sorted.is_empty() && self.selected.is_empty() {
             self.selection(0, &sorted, Modifiers::NONE);
         }
@@ -1430,7 +1447,7 @@ impl Files {
                 i.pointer.primary_released(),
             )
         });
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
+        if ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Escape)) {
             self.drag_paths.clear();
         }
         let was_dragging = self.dragging();
@@ -1477,10 +1494,13 @@ impl Files {
                 }
             }
         }
-        let enabled = self.look.is_none() && self.menu.is_none() && self.groups.panel.is_none();
+        // Raw egui input is shared even when a modal has disabled this panel.
+        let enabled = ui.is_enabled()
+            && self.look.is_none()
+            && self.menu.is_none()
+            && self.groups.panel.is_none();
         let key = |k| enabled && ui.input(|i| i.key_pressed(k));
-        if ui.is_enabled()
-            && enabled
+        if enabled
             && !was_dragging
             && !self.selected.is_empty()
             && !ui.ctx().wants_keyboard_input()
@@ -1517,7 +1537,7 @@ impl Files {
             };
             if step != 0 {
                 let idx = self
-                    .anchor
+                    .anchor_index(&sorted)
                     .map_or(0, |i| i.saturating_add_signed(step))
                     .min(sorted.len() - 1);
                 self.selection(idx, &sorted, mods);
@@ -1527,11 +1547,11 @@ impl Files {
                 self.selected = sorted.iter().map(|i| i.path.clone()).collect();
             }
             if key(Key::Enter) {
-                if let Some(i) = self.anchor.and_then(|i| sorted.get(i)) {
-                    if let Some(tile) = tiles.get(&i.path) {
+                if let Some(path) = &self.anchor {
+                    if let Some(tile) = tiles.get(path) {
                         self.groups.open(tile, false);
                     } else {
-                        self.action = Some(Action::Open(i.path.clone()));
+                        self.action = Some(Action::Open(path.clone()));
                     }
                 }
             }
@@ -1821,11 +1841,15 @@ impl Files {
                     if let (Some((start, keep)), Some(at)) = (&self.mark, pointer) {
                         let range = Rect::from_two_pos(*start + origin.to_vec2(), at);
                         self.selected = keep.clone();
+                        let mut last = None;
                         for (i, it) in sorted.iter().enumerate() {
                             if range.intersects(bounds(i)) {
                                 self.selected.insert(it.path.clone());
-                                self.anchor = Some(i);
+                                last = Some(&it.path);
                             }
+                        }
+                        if let Some(path) = last {
+                            self.anchor = Some(path.clone());
                         }
                         shape(
                             ui.painter(),
@@ -1844,7 +1868,7 @@ impl Files {
             self.mark = None;
         }
         if key(Key::Space) && (!search || !ui.ctx().wants_keyboard_input()) {
-            if let Some(i) = hover_idx.or(self.anchor) {
+            if let Some(i) = hover_idx.or_else(|| self.anchor_index(&sorted)) {
                 if let Some(tile) = sorted.get(i).and_then(|item| tiles.get(&item.path)) {
                     self.groups.open(tile, false);
                 } else {
@@ -1937,8 +1961,10 @@ impl Files {
                 });
             }
         }
-        self.popup(ui, r, &sorted, search, &tiles, file_colors);
-        self.expanded_group(ui, r, &tiles);
+        if ui.is_enabled() {
+            self.popup(ui, r, &sorted, search, &tiles, file_colors);
+            self.expanded_group(ui, r, &tiles);
+        }
         #[cfg(windows)]
         if !self.inline_visible || self.groups.panel.is_some() || self.look.is_some() {
             self.inline = None;
@@ -2145,6 +2171,9 @@ impl Files {
         }
     }
     pub fn overlay(&mut self, ui: &mut Ui, screen: Rect) -> bool {
+        if !ui.is_enabled() {
+            return false;
+        }
         let Some(mut look) = self.look.take() else {
             return false;
         };
@@ -2504,6 +2533,126 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the same raw keyboard events as the file panel under a dialog.
+    fn panel_key(
+        files: &mut Files,
+        items: &[Item],
+        search: bool,
+        enabled: bool,
+        key: Key,
+    ) -> Option<Action> {
+        let bounds = rect(0., 0., 960., 640.);
+        let input = RawInput {
+            screen_rect: Some(bounds),
+            events: vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut action = None;
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        fonts.families.insert(
+            FontFamily::Name("bold".into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                action = files.ui(
+                    ui,
+                    bounds,
+                    "test",
+                    items,
+                    &[],
+                    search,
+                    false,
+                    &HashMap::new(),
+                );
+            });
+        });
+        action
+    }
+
+    #[test]
+    fn disabled_panel_leaves_keys_to_the_dialog() {
+        let items = ["a.lnk", "b.lnk"].map(|name| Item {
+            path: name.into(),
+            ..Default::default()
+        });
+        let mut files = Files {
+            linked: true,
+            sort: Some((0, false)),
+            ..Default::default()
+        };
+        panel_key(&mut files, &items, false, true, Key::ArrowDown);
+        assert!(files.selected.contains(&items[0].path));
+        for key in [Key::Enter, Key::ArrowRight, Key::Space, Key::Delete] {
+            assert!(panel_key(&mut files, &items, false, false, key).is_none());
+            assert!(files.look.is_none());
+            assert!(files.selected.contains(&items[0].path));
+        }
+        assert!(matches!(
+            panel_key(&mut files, &items, false, true, Key::Enter),
+            Some(Action::Open(p)) if p == items[0].path
+        ));
+    }
+
+    #[test]
+    fn keyboard_follows_selected_path_through_sort_and_refresh() {
+        let items = ["a.txt", "b.txt", "c.txt"].map(|name| Item {
+            path: name.into(),
+            ..Default::default()
+        });
+        let mut files = Files {
+            sort: Some((0, false)),
+            ..Default::default()
+        };
+        panel_key(&mut files, &items, false, true, Key::ArrowDown);
+        files.sort = Some((0, true));
+        assert!(matches!(
+            panel_key(&mut files, &items, false, true, Key::Enter),
+            Some(Action::Open(p)) if p == items[0].path
+        ));
+        panel_key(&mut files, &items, false, true, Key::Space);
+        let look = files.look.take().unwrap();
+        assert_eq!(look.files[look.index].path, items[0].path);
+        let reversed: Vec<_> = items.iter().rev().collect();
+        files.selection(1, &reversed, Modifiers::SHIFT);
+        assert_eq!(
+            files.selected,
+            HashSet::from([items[0].path.clone(), items[1].path.clone()])
+        );
+        files.selection(2, &reversed, Modifiers::NONE);
+        assert!(panel_key(&mut files, &items[1..], false, true, Key::Enter).is_none());
+        assert!(files.selected.is_empty());
+        assert!(files.anchor.is_none());
+    }
+
+    #[test]
+    fn search_navigation_survives_reordered_results() {
+        let mut items = ["first", "next"].map(|name| Item {
+            path: name.into(),
+            ..Default::default()
+        });
+        let mut files = Files::default();
+        panel_key(&mut files, &items, true, true, Key::ArrowDown);
+        assert!(files.selected.contains(&items[1].path));
+        items.reverse();
+        assert!(matches!(
+            panel_key(&mut files, &items, true, true, Key::Enter),
+            Some(Action::Open(p)) if p == items[0].path
+        ));
+    }
+
     #[test]
     fn color_menu_marks_selection_and_can_clear_it() {
         fn click_swatch(ctx: &Context, files: &mut Files, entry: &Item, row: usize) -> Action {

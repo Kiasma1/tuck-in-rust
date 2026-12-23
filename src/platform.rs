@@ -363,6 +363,37 @@ pub fn autostart(on: bool) -> Result<(), String> {
         Ok(())
     }
 }
+/// Return the volume and stable file index for the object opened by the caller.
+pub(crate) fn file_id(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO,
+    };
+    let handle = file.as_raw_handle();
+    let mut id = FILE_ID_INFO::default();
+    // Both buffers have the layout requested by the corresponding Windows call.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            std::ptr::from_mut(&mut id).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        ) != 0
+    };
+    if ok && id.FileId.Identifier != [0; 16] {
+        return Some((id.VolumeSerialNumber, id.FileId.Identifier));
+    }
+    let mut legacy = BY_HANDLE_FILE_INFORMATION::default();
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut legacy) } != 0;
+    let index = (u64::from(legacy.nFileIndexHigh) << 32) | u64::from(legacy.nFileIndexLow);
+    (ok && index != 0).then(|| {
+        let mut identifier = [0; 16];
+        identifier[..8].copy_from_slice(&index.to_le_bytes());
+        (u64::from(legacy.dwVolumeSerialNumber), identifier)
+    })
+}
+
 // Shell parsers expect a DOS path. Accept an extended path from canonicalize
 // only if the ordinary spelling resolves to precisely the same file.
 fn shell_path(path: &std::path::Path) -> Vec<u16> {

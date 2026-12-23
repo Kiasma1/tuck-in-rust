@@ -22,22 +22,28 @@
 (check-sat)
 (pop)
 
-; transfer::Watch. State -1 missing, 0 fresh, 1 stable once, 255 settled.
+; transfer::Watch. -1 missing, 0 fresh, 1 stable once, 2..4 retry,
+; 5 exhausted until the fingerprint changes, 255 baseline/restored/success.
 ; The transition for a present name is independent of every other name.
 (declare-const ready Bool)
 (declare-const same Bool)
 (declare-const old Int)
-(define-fun emit ((n Int) (s Bool)) Bool (and ready (= n 1) s))
-(define-fun obs ((n Int) (s Bool)) Int
-  (ite (or (not ready) (= n 255) (emit n s)) 255
-    (ite (and (= n 0) s) 1 0)))
+(define-fun emit ((n Int) (s Bool)) Bool (and ready (<= 1 n 4) s))
+(define-fun obs ((n Int) (s Bool) (success Bool)) Int
+  (ite (or (not ready) (= n 255) (and (emit n s) success)) 255
+    (ite (or (= n (- 1)) (not s)) 0
+      (ite (= n 5) 5 (+ n 1)))))
 (push)
-(assert (or (= old (- 1)) (= old 0) (= old 1) (= old 255)))
-(assert (or (and (not ready) (or (emit old same) (not (= (obs old same) 255))))
-            (not (= (obs 255 same) 255)) (emit 255 same)
-            (and (emit old same) (not (= (obs old same) 255)))
-            (and ready (or (emit (- 1) same) (emit (obs (- 1) same) true)
-                           (not (emit (obs (obs (- 1) same) true) true))))))
+(assert (or (<= (- 1) old 5) (= old 255)))
+(assert (or (and (not ready) (or (emit old same) (not (= (obs old same false) 255))))
+            (not (= (obs 255 same false) 255)) (emit 255 same)
+            (and (emit old same) (not (= (obs old same true) 255)))
+            (and (emit old same) (not (= (obs old same false) (+ old 1))))
+            (and ready (<= 1 old 4) (not (emit old true)))
+            (and ready (or (emit 5 true) (not (= (obs 5 true false) 5))))
+            (and ready (< old 255) (not (= (obs old false false) 0)))
+            (and ready (or (emit (- 1) same) (emit (obs (- 1) same false) true)
+                           (not (emit (obs (obs (- 1) same false) true false) true))))))
 (check-sat)
 (pop)
 

@@ -18,6 +18,61 @@ impl raw_window_handle::HasWindowHandle for App {
         Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(RawWindowHandle::Win32(raw)) })
     }
 }
+#[derive(PartialEq)]
+struct RecycleIdentity {
+    id: (u64, [u8; 16]),
+    stamp: organize::Stamp,
+}
+
+impl RecycleIdentity {
+    fn read(path: &Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        // Query both files and folders without following a replacement link.
+        let file = fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        Some(Self {
+            id: platform::file_id(&file)?,
+            stamp: organize::metadata_stamp(&file.metadata().ok()?)?,
+        })
+    }
+}
+
+pub(super) struct RecycleDraft {
+    pub(super) paths: Vec<PathBuf>,
+    original: Vec<RecycleIdentity>,
+}
+
+impl RecycleDraft {
+    fn capture(paths: Vec<PathBuf>) -> Result<Self, String> {
+        let original = paths
+            .iter()
+            .map(|p| {
+                RecycleIdentity::read(p)
+                    .ok_or_else(|| format!("无法确认文件身份，已取消删除 · {}", p.display()))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { paths, original })
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        for (path, original) in self.paths.iter().zip(&self.original) {
+            if RecycleIdentity::read(path).as_ref() != Some(original) {
+                return Err(format!(
+                    "项目已变化或无法访问，整批删除已取消。请重新选择 · {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The path is captured when the dialog opens so confirming it cannot create
 /// a directory in a different view.
 pub(super) struct FolderDraft {
@@ -272,9 +327,7 @@ impl App {
             ) {
                 Ok(_) => {
                     ok += 1;
-                    if self.prefs.copy {
-                        self.watch_restored(&path);
-                    }
+                    self.watch_restored(&path);
                 }
                 Err(e) => error = Some(e),
             }
@@ -321,7 +374,7 @@ impl App {
         self.reload_files();
     }
     pub fn confirm_recycle(&mut self, ctx: &Context) {
-        let Some(paths) = self.recycling.as_ref() else {
+        let Some(RecycleDraft { paths, .. }) = self.recycling.as_ref() else {
             return;
         };
         let mut confirmed = false;
@@ -389,13 +442,14 @@ impl App {
         if cancel {
             self.recycling = None;
         } else if confirmed {
-            let paths = self.recycling.take().unwrap();
-            if let Err(e) = self.check_files(&paths) {
+            let draft = self.recycling.take().unwrap();
+            if let Err(e) = self.check_files(&draft.paths).and_then(|()| draft.verify()) {
                 self.notify(e);
+                self.reload_files();
                 return;
             }
-            let result = platform::recycle(self.hwnd, &paths);
-            self.shell_result(&paths, result, true);
+            let result = platform::recycle(self.hwnd, &draft.paths);
+            self.shell_result(&draft.paths, result, true);
         }
     }
     pub fn confirm(&self, title: &str, message: String) -> bool {
@@ -529,7 +583,10 @@ impl App {
                     self.notify(e);
                     return;
                 }
-                self.recycling = Some(paths);
+                match RecycleDraft::capture(paths) {
+                    Ok(draft) => self.recycling = Some(draft),
+                    Err(e) => self.notify(e),
+                }
             }
             Drag(paths) => {
                 if let Err(e) = self.check_files(&paths) {
@@ -1010,6 +1067,52 @@ impl App {
             Import => self.import_settings(),
             Quit => ui.ctx().send_viewport_cmd(ViewportCommand::Close),
         }
+    }
+}
+
+#[cfg(test)]
+mod recycle_tests {
+    use super::*;
+
+    #[test]
+    fn replacing_a_file_with_a_folder_cancels_the_entire_batch() {
+        library::tests::fixture(|base| {
+            let first = base.join("one.txt");
+            let second = base.join("two");
+            fs::write(&first, "one").unwrap();
+            fs::write(&second, "two").unwrap();
+            let draft = RecycleDraft::capture(vec![first.clone(), second.clone()]).unwrap();
+            draft.verify().unwrap();
+            fs::rename(&second, base.join("old")).unwrap();
+            fs::create_dir(&second).unwrap();
+            fs::write(second.join("child"), "keep").unwrap();
+            assert!(draft.verify().is_err());
+            assert_eq!(fs::read(first).unwrap(), b"one");
+            assert_eq!(fs::read(second.join("child")).unwrap(), b"keep");
+            RecycleDraft::capture(vec![second])
+                .unwrap()
+                .verify()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn deletion_rejects_an_edited_replaced_or_missing_file() {
+        library::tests::fixture(|base| {
+            let path = base.join("note.txt");
+            fs::write(&path, "initial").unwrap();
+            let first = RecycleDraft::capture(vec![path.clone()]).unwrap();
+            fs::write(&path, "edited").unwrap();
+            assert!(first.verify().is_err());
+            let second = RecycleDraft::capture(vec![path.clone()]).unwrap();
+            fs::rename(&path, base.join("original")).unwrap();
+            assert!(second.verify().is_err());
+            assert!(RecycleDraft::capture(vec![path.clone()]).is_err());
+            fs::write(&path, "edited").unwrap();
+            let new_id = RecycleIdentity::read(&path).unwrap().id;
+            assert_ne!(second.original[0].id, new_id);
+            assert!(second.verify().is_err());
+        });
     }
 }
 

@@ -38,6 +38,47 @@ fn run(batch: &Batch, lib: &mut Library, rows: &mut [Row]) {
 }
 
 #[test]
+fn desktop_skips_inactive_vaults_and_rechecks_previously_selected_folders() {
+    fixture(|base| {
+        let (mut batch, mut lib, personal, _) = sample(base);
+        let active = lib.root.clone();
+        let parent = personal.join("projects");
+        let previous = parent.join("archive");
+        fs::create_dir_all(&previous).unwrap();
+        let file = previous.join("receipt.txt");
+        fs::write(&file, b"keep").unwrap();
+        let mut stale = batch.sources.scan(&lib);
+        assert_eq!(stale.len(), 1);
+        assert!(stale[0].selected());
+
+        // Switching vaults does not change the parent folder's metadata.
+        lib.change_root(&previous).unwrap();
+        lib.collect(&file, None, false, false).unwrap();
+        lib.change_root(&active).unwrap();
+        let mut lib = Library::load(&batch.sources.data, &active);
+        assert_eq!(stamp(&parent), stale[0].stamp);
+        run(&batch, &mut lib, &mut stale);
+        assert!(matches!(stale[0].outcome, Outcome::Failed(_)));
+        for (desktop, protected) in [
+            (&personal, &parent),
+            (&parent, &previous),
+            (&previous, &file),
+        ] {
+            batch.sources.dirs[0] = Some(desktop.clone());
+            let rows = batch.sources.scan(&lib);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(&rows[0].entry.path, protected);
+            assert!(!rows[0].selectable() && !rows[0].checked);
+            assert!(lib.collect(protected, None, false, false).is_err());
+        }
+        assert!(lib.items.is_empty());
+        lib.change_root(&previous).unwrap();
+        assert_eq!(lib.items[0].path, file);
+        assert_eq!(fs::read(file).unwrap(), b"keep");
+    });
+}
+
+#[test]
 fn public_shortcuts_require_explicit_selection_even_if_queued() {
     fixture(|base| {
         let (batch, mut lib, _, shared) = sample(base);
