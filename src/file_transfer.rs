@@ -273,7 +273,7 @@ impl App {
                             self.watch_restored(p);
                         }
                     }
-                    self.reload_files();
+                    self.reload_files(self.library.files_may_have_changed);
                     // A watcher job can finish with the drawer closed. Let the
                     // user read both paths before dismissing an uncertain result.
                     if !job.reviews.is_empty() {
@@ -293,7 +293,7 @@ impl App {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.library = Library::load(&self.dir, &self.library.root);
-                    self.reload_files();
+                    self.reload_files(true);
                     self.notify("传输中断，已重新读取索引，请核对原位置和目标目录");
                     return;
                 }
@@ -396,11 +396,16 @@ mod tests {
                 "已移动 1 项 · 已更新标签 1 项 · 需要核对 1 项"
             );
             assert_eq!(after.items.len(), 2);
+            assert!(after.files_may_have_changed, "a mixed batch moved a file");
             assert_eq!(fs::read(&inside).unwrap(), b"original");
             let job = Transfer::new(&after, vec![inside], collect(true));
             let (events, after) = finish(&job);
             assert!(matches!(&events[..], [(0, Outcome::Tagged(_))]));
             assert_eq!(after.items.len(), 2);
+            assert!(
+                !after.files_may_have_changed,
+                "retagging inherits no prior writes"
+            );
         });
     }
 
@@ -465,6 +470,31 @@ mod tests {
     }
 
     #[test]
+    fn failed_move_checks_preserve_search_but_partial_success_requires_a_scan() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let lib = Library::load(&cfg, &base.join("vault"));
+            let here = base.join("here");
+            fs::create_dir(&here).unwrap();
+            let file = here.join("here.txt");
+            fs::write(&file, "keep").unwrap();
+            let job = Transfer::new(&lib, vec![file.clone()], Operation::Move(here.clone()));
+            let (events, after) = finish(&job);
+            assert!(matches!(&events[..], [(0, Outcome::Failed(_))]));
+            assert!(!after.files_may_have_changed);
+            let other = base.join("other.txt");
+            fs::write(&other, "move").unwrap();
+            let job = Transfer::new(&after, vec![other, file], Operation::Move(here));
+            let (events, after) = finish(&job);
+            assert!(matches!(
+                &events[..],
+                [(0, Outcome::Moved(_)), (1, Outcome::Failed(_))]
+            ));
+            assert!(after.files_may_have_changed);
+        });
+    }
+
+    #[test]
     fn queued_drop_preflights_every_source_before_moving_and_handles_collisions() {
         fixture(|base| {
             let lib = Library::load(&base.join("cfg"), &base.join("vault"));
@@ -478,8 +508,9 @@ mod tests {
                 vec![file.clone(), base.join("missing")],
                 Operation::Move(dest.clone()),
             );
-            let (events, _) = finish(&job);
+            let (events, after) = finish(&job);
             assert!(matches!(&events[..], [(1, Outcome::Failed(_))]));
+            assert!(!after.files_may_have_changed);
             assert!(file.exists());
             let job = Transfer::new(&lib, vec![file.clone()], Operation::Move(dest.clone()));
             let (events, _) = finish(&job);
@@ -551,6 +582,7 @@ mod tests {
             go.send(()).unwrap();
             let (events, saved) = finish(&job);
             assert!(events.is_empty() && saved.items.is_empty());
+            assert!(!saved.files_may_have_changed);
             assert!(file.exists());
         });
     }

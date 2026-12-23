@@ -623,18 +623,21 @@ impl App {
     fn check_data(&mut self) {
         self.poll_transfer();
         if let Some((folder, rx)) = &self.directory {
-            match rx.try_recv() {
-                Ok(items) => {
-                    if self.folder() == Some(folder) {
-                        self.items = items;
-                    }
-                    self.directory = None;
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(std::io::Error::other("目录读取中断")))
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.directory = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                if self.folder() == Some(folder) {
+                    self.items = self.files.directory.accept(result);
+                }
+                self.directory = None;
             }
         }
-        if self.search.poll() && self.view == View::Search {
+        if self.search.poll() && self.view.search_results(&self.path) {
             self.refresh()
         }
         if self.last_poll.elapsed().as_secs() >= 1 {
@@ -671,6 +674,10 @@ impl App {
         }
         if let Some(tag) = self.drop_tag.clone() {
             self.file_action(files::Action::Tag(drops, tag));
+            return;
+        }
+        if panel && self.files.directory.blocked() {
+            self.notify("请在文件夹加载成功后重新拖入");
             return;
         }
         let dir = self.drop_folder.clone().or_else(|| {

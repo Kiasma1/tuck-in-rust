@@ -154,14 +154,40 @@ pub(crate) fn ignored(name: &str) -> bool {
     ) || name.starts_with("~$")
 }
 
-pub fn list_dir(path: &Path) -> Vec<Item> {
+pub struct DirectoryListing {
+    pub items: Vec<Item>,
+    pub skipped: usize,
+}
+
+pub fn list_dir(path: &Path) -> io::Result<DirectoryListing> {
+    let entries = path.read_dir()?.map(|entry| entry.map(|e| e.path()));
+    Ok(read_entries(entries))
+}
+
+fn read_entries(entries: impl IntoIterator<Item = io::Result<PathBuf>>) -> DirectoryListing {
     let mut items = Vec::new();
-    if let Ok(entries) = path.read_dir() {
-        for entry in entries.flatten() {
-            if !ignored(&entry.file_name().to_string_lossy().to_lowercase()) {
-                items.push(Item::from_path(&entry.path()));
-            }
+    let mut skipped = 0;
+    for entry in entries {
+        let Ok(path) = entry else {
+            skipped += 1;
+            continue;
+        };
+        if path
+            .file_name()
+            .is_some_and(|name| ignored(&name.to_string_lossy().to_lowercase()))
+        {
+            continue;
         }
+        let Ok(meta) = path.metadata() else {
+            skipped += 1;
+            continue;
+        };
+        let mut item = Item {
+            path,
+            ..Item::default()
+        };
+        item.update(&meta);
+        items.push(item);
     }
     items.sort_by_cached_key(|i| {
         (
@@ -173,7 +199,7 @@ pub fn list_dir(path: &Path) -> Vec<Item> {
                 .to_lowercase(),
         )
     });
-    items
+    DirectoryListing { items, skipped }
 }
 
 #[derive(Clone, Debug)]
@@ -649,6 +675,14 @@ impl PendingCollection {
     }
 }
 
+fn ensure_transfer_dir(dir: &Path, changed: &mut bool) -> Result<(), String> {
+    if !dir.is_dir() {
+        *changed = true;
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn absent(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
@@ -666,6 +700,10 @@ pub struct Library {
     vaults: HashMap<PathBuf, Vault>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<PendingCollection>,
+    // Set immediately before a filesystem write, including one that may
+    // partially succeed. The background worker resets this for each batch.
+    #[serde(skip)]
+    pub(crate) files_may_have_changed: bool,
     #[serde(skip)]
     config: PathBuf,
     #[serde(skip)]
@@ -732,6 +770,7 @@ impl Library {
             file_colors: HashMap::new(),
             vaults: HashMap::new(),
             pending: None,
+            files_may_have_changed: false,
         }
     }
 
@@ -970,7 +1009,7 @@ impl Library {
         {
             return Err("不能收纳保存目录、配置文件或它们的上级目录".into());
         }
-        fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
+        ensure_transfer_dir(&self.root, &mut self.files_may_have_changed)?;
         let root = fs::canonicalize(&self.root).map_err(|e| e.to_string())?;
         if root == config || same_or_child(&root, &source) {
             return Err("不能收纳到配置目录或文件夹自身".into());
@@ -1002,7 +1041,7 @@ impl Library {
         if subfolders {
             validate_folder_name(&tag).map_err(|e| format!("请先重命名标签「{tag}」。{e}"))?;
             dir.push(&tag);
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            ensure_transfer_dir(&dir, &mut self.files_may_have_changed)?;
             ordinary(&dir).map_err(|e| e.to_string())?;
             if resolved_guard(&dir) == config {
                 return Err("不能将项目放入应用配置目录".into());
@@ -1029,6 +1068,7 @@ impl Library {
         let result = if FileIdentity::read(&plan.src).as_ref() != Some(&original) {
             Err("项目已变化或无法访问，请重新选择".into())
         } else {
+            self.files_may_have_changed = true;
             match transfer(&plan.src, &plan.dest, copy) {
                 Ok(()) => Ok(self.finish_collection(&plan)),
                 Err(e) if !absent(&plan.dest) => Ok(plan.review(&e.to_string())),
@@ -1181,12 +1221,13 @@ impl Library {
         if !origin.is_absolute() || same_or_child(parent, path) || actual == self.data_root() {
             return Err("原位置无效".into());
         }
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        ensure_transfer_dir(parent, &mut self.files_may_have_changed)?;
         let dest = self
             .unique(parent, origin, directory)
             .map_err(|e| e.to_string())?;
         self.save()?;
         verify()?;
+        self.files_may_have_changed = true;
         transfer(path, &dest, false).map_err(|e| format!("还原失败，{e}"))?;
         if !absent(path) {
             return Err(format!(
@@ -1379,6 +1420,7 @@ impl Library {
         let dst = self
             .unique(dir, src, source.is_dir())
             .map_err(|e| e.to_string())?;
+        self.files_may_have_changed = true;
         transfer(src, &dst, false).map_err(|e| e.to_string())?;
         if src.try_exists().unwrap_or(true) {
             return Err("未能确认原件已移走，请检查两处文件".into());
@@ -2047,6 +2089,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn directory_listing_distinguishes_missing_empty_and_partial_results() {
+        fixture(|base| {
+            let path = base.join("mapped");
+            assert!(matches!(list_dir(&path), Err(e) if e.kind() == io::ErrorKind::NotFound));
+            fs::create_dir(&path).unwrap();
+            let hidden = path.join("desktop.ini");
+            fs::write(&hidden, "ignore").unwrap();
+            let empty = list_dir(&path).unwrap();
+            assert!(empty.items.is_empty() && empty.skipped == 0);
+            let readable = path.join("readable.txt");
+            fs::write(&readable, b"ok").unwrap();
+            let partial = read_entries([
+                Ok(hidden),
+                Err(io::ErrorKind::PermissionDenied.into()),
+                Ok(readable.clone()),
+                Ok(path.join("gone")),
+            ]);
+            assert_eq!(partial.skipped, 2);
+            assert_eq!(partial.items.len(), 1);
+            assert_eq!(partial.items[0].path, readable);
+            assert_eq!(partial.items[0].size, 2);
+        });
+    }
+
+    #[test]
     fn folder_copy_move_tags_and_mappings() {
         fixture(|base| {
             let (settings, vault) = (base.join("cfg"), base.join("vault"));
@@ -2068,7 +2135,7 @@ pub(crate) mod tests {
             lib.forget(&copied).unwrap();
             assert!(copied.is_file() && child.is_file());
             let linked = Library::load(&settings, &vault);
-            assert_eq!(list_dir(&linked.mappings[0])[0].path, child);
+            assert_eq!(list_dir(&linked.mappings[0]).unwrap().items[0].path, child);
             assert!(lib.collect(&vault, None, false, false).is_err());
             assert!(lib.collect(base, None, false, false).is_err());
             assert!(lib

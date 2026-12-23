@@ -440,14 +440,30 @@ fn recycle_generated() {
         let path = dir.join("Tuck In 回收站测试样例.txt");
         std::fs::write(&path, b"Tuck In test fixture").unwrap();
         let before = recycle_count(&path).unwrap();
-        recycle(0, std::slice::from_ref(&path)).unwrap();
+        let result = recycle(0, std::slice::from_ref(&path));
+        assert!(result.files_may_have_changed);
+        result.result.unwrap();
         assert!(!path.try_exists().unwrap());
         assert!(recycle_count(&path).unwrap() > before);
     });
     unsafe { CoUninitialize() };
 }
 
-pub fn recycle(hwnd: isize, paths: &[PathBuf]) -> Result<(), String> {
+pub struct ShellResult {
+    pub files_may_have_changed: bool,
+    pub result: Result<(), String>,
+}
+
+pub fn recycle(hwnd: isize, paths: &[PathBuf]) -> ShellResult {
+    let mut started = false;
+    let result = recycle_inner(hwnd, paths, &mut started);
+    ShellResult {
+        files_may_have_changed: started,
+        result,
+    }
+}
+
+fn recycle_inner(hwnd: isize, paths: &[PathBuf], started: &mut bool) -> Result<(), String> {
     let mut checked = std::collections::HashSet::new();
     for path in paths {
         if checked.insert(path.components().next()) {
@@ -466,7 +482,7 @@ pub fn recycle(hwnd: isize, paths: &[PathBuf]) -> Result<(), String> {
             },
         },
     };
-    let run = || -> windows::core::Result<bool> {
+    let mut run = || -> windows::core::Result<bool> {
         unsafe {
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
             if hwnd != 0 {
@@ -485,6 +501,8 @@ pub fn recycle(hwnd: isize, paths: &[PathBuf]) -> Result<(), String> {
                     SHCreateItemFromParsingName(PCWSTR(shell_path(path).as_ptr()), None)?;
                 op.DeleteItem(&item, None)?;
             }
+            // An aborted recycle can already have moved some of the items.
+            *started = true;
             op.PerformOperations()?;
             Ok(!op.GetAnyOperationsAborted()?.as_bool())
         }
@@ -496,23 +514,40 @@ pub fn recycle(hwnd: isize, paths: &[PathBuf]) -> Result<(), String> {
     }
 }
 
-pub fn drag(paths: &[PathBuf]) -> Result<(), String> {
+// The high-level wrapper loses DRAGDROP_S_CANCEL. A zero drop effect alone
+// cannot prove cancellation, since a target can perform its own move.
+fn drag_result(status: i32) -> ShellResult {
+    ShellResult {
+        files_may_have_changed: status != DRAGDROP_S_CANCEL,
+        result: windows::core::HRESULT(status)
+            .ok()
+            .map_err(|e| e.to_string()),
+    }
+}
+
+#[test]
+fn only_explicit_shell_cancellation_preserves_the_search_index() {
+    let cancelled = drag_result(DRAGDROP_S_CANCEL);
+    assert!(cancelled.result.is_ok() && !cancelled.files_may_have_changed);
+    for code in [DRAGDROP_S_DROP, S_OK, E_FAIL] {
+        let outcome = drag_result(code);
+        assert!(outcome.files_may_have_changed);
+        assert_eq!(outcome.result.is_err(), code == E_FAIL);
+    }
+}
+
+pub fn drag(paths: &[PathBuf]) -> ShellResult {
     use windows::{
-        core::PCWSTR,
+        core::{Interface, PCWSTR},
         Win32::{
-            System::{
-                Com::{CoTaskMemFree, IDataObject},
-                Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE},
-            },
-            UI::Shell::{
-                BHID_DataObject, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
-                SHParseDisplayName,
-            },
+            System::Com::{CoTaskMemFree, IDataObject},
+            UI::Shell::{BHID_DataObject, SHCreateShellItemArrayFromIDLists, SHParseDisplayName},
         },
     };
+    use windows_sys::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE};
     unsafe {
         let mut list = Vec::new();
-        let result = (|| -> windows::core::Result<()> {
+        let result = (|| -> windows::core::Result<ShellResult> {
             for path in paths {
                 let mut pidl = null_mut();
                 SHParseDisplayName(PCWSTR(shell_path(path).as_ptr()), None, &mut pidl, 0, None)?;
@@ -520,12 +555,22 @@ pub fn drag(paths: &[PathBuf]) -> Result<(), String> {
             }
             let items = SHCreateShellItemArrayFromIDLists(&list)?;
             let data: IDataObject = items.BindToHandler(None, &BHID_DataObject)?;
-            SHDoDragDrop(None, &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE)?;
-            Ok(())
+            let mut effect = 0;
+            // Keep the COM object alive through the synchronous shell call.
+            Ok(drag_result(SHDoDragDrop(
+                null_mut(),
+                data.as_raw(),
+                null_mut(),
+                DROPEFFECT_COPY | DROPEFFECT_MOVE,
+                &mut effect,
+            )))
         })();
         for id in list {
             CoTaskMemFree(Some(id.cast()))
         }
-        result.map_err(|e| e.to_string())
+        result.unwrap_or_else(|e| ShellResult {
+            files_may_have_changed: false,
+            result: Err(e.to_string()),
+        })
     }
 }

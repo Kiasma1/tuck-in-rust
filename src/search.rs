@@ -598,6 +598,16 @@ impl Search {
         self.count
     }
 
+    pub fn after_operation(&mut self, files_may_have_changed: bool) {
+        if files_may_have_changed {
+            self.invalidate();
+        } else {
+            // Re-evaluate results against the current files while preserving
+            // the scan and the index built so far.
+            self.previous.take();
+        }
+    }
+
     // Discard the receiver too: a snapshot from before the file operation
     // must never become the final answer after a move or mkdir.
     pub fn invalidate(&mut self) {
@@ -865,6 +875,33 @@ mod tests {
             assert_eq!(hits[0].path, moved);
             s.ensure_current(Some(&root), &[]);
             assert!(!s.busy(), "ordinary keystrokes must not restart the scan");
+        });
+    }
+
+    #[test]
+    fn no_op_keeps_running_and_finished_scans_and_real_writes_restart_them() {
+        crate::library::tests::fixture(|base| {
+            let root = base.join("root");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("old.txt"), "test").unwrap();
+            let mut s = Search::new(base);
+            s.ensure_current(Some(&root), &[]);
+            let old = s.cancel.clone();
+            s.after_operation(false);
+            s.ensure_current(Some(&root), &[]);
+            assert!(Arc::ptr_eq(&s.cancel, &old) && s.busy());
+            finish(&mut s);
+            assert_eq!(s.query("old", "全部").len(), 1);
+            s.after_operation(false);
+            s.ensure_current(Some(&root), &[]);
+            assert!(!s.busy() && !old.load(Ordering::Relaxed));
+            assert_eq!(s.query("old", "全部").len(), 1);
+            fs::write(root.join("new.txt"), "test").unwrap();
+            s.after_operation(true);
+            s.ensure_current(Some(&root), &[]);
+            assert!(s.busy() && old.load(Ordering::Relaxed));
+            finish(&mut s);
+            assert_eq!(s.query("new", "全部").len(), 1);
         });
     }
 

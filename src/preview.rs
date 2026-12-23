@@ -35,19 +35,19 @@ enum Render {
     Card,
     Full(u32),
     Web,
+    WebZoom,
 }
 
-// A 960 × 600 web texture takes about 2.2 MiB. Grow the web bucket to
-// cover visible cards on dense layouts, then shrink it when those cards go away.
+// These are warm cache sizes. Every visible card is eligible, while the
+// per-lane queue bounds pending work and dense grids get smaller textures.
 const WARM_LIMIT: [usize; 3] = [24, 160, 3];
-const MAX_LIMIT: [usize; 3] = [96, 160, 3];
 
 impl Render {
     fn bucket(self) -> usize {
         match self {
             Self::Web => 0,
             Self::Card => 1,
-            Self::Full(_) => 2,
+            Self::Full(_) | Self::WebZoom => 2,
         }
     }
 }
@@ -90,6 +90,7 @@ impl Lane {
 
 #[derive(Default)]
 struct Dispatch {
+    visible: [usize; 3],
     queues: [VecDeque<Key>; 5],
     running: HashSet<Key>,
     wanted: HashSet<Key>,
@@ -195,16 +196,32 @@ fn thumbnail_kind(key: &Key) -> Option<Kind> {
     }
 }
 
+// Text, Office and PDF previews share the precise source monitor but
+// never participate in disk caching.
+fn track_version(key: &Key) -> bool {
+    if key.directory {
+        return false;
+    }
+    let suffix = ext(&key.path);
+    is_text(&suffix)
+        || matches!(
+            suffix.as_str(),
+            "pdf" | "docx" | "xlsx" | "pptx" | "doc" | "xls" | "ppt" | "zip"
+        )
+        || thumbnail_kind(key).is_some()
+}
+
 fn load_preview(
     key: &Key,
     disk: Option<&DiskCache>,
     cancelled: &impl Fn() -> bool,
 ) -> (Option<Decoded>, Option<Stamp>, Option<Kind>) {
     let kind = thumbnail_kind(key);
-    let stamp = kind.and_then(|_| Stamp::read(&key.path));
+    let tracked = track_version(key);
+    let stamp = tracked.then(|| Stamp::read(&key.path)).flatten();
     let stored_kind = match (key.render, kind) {
         (Render::Card, Some(Kind::Photo)) => Some(Kind::Photo),
-        (Render::Web, Some(Kind::Web)) => Some(Kind::Web),
+        (Render::Web | Render::WebZoom, Some(Kind::Web)) => Some(Kind::Web),
         _ => None,
     };
     let cached = match (disk, stamp, stored_kind) {
@@ -214,7 +231,7 @@ fn load_preview(
     let persist = cached.is_none().then_some(stored_kind).flatten();
     let data = cached.or_else(|| {
         let size = stamp.map_or(key.size, Stamp::size);
-        if key.render == Render::Web {
+        if matches!(key.render, Render::Web | Render::WebZoom) {
             (size <= 4 * 1024 * 1024)
                 .then(|| webpage(&key.path, true, cancelled))
                 .flatten()
@@ -222,7 +239,7 @@ fn load_preview(
             decode(key, size)
         }
     });
-    if kind.is_some() && Stamp::read(&key.path) != stamp || cancelled() {
+    if tracked && Stamp::read(&key.path) != stamp || cancelled() {
         return (None, None, None);
     }
     (
@@ -243,6 +260,30 @@ pub struct Cache {
     limits: [usize; 3],
     revision: u64,
     clock: u64,
+}
+
+// Bound the pixels uploaded per card instead of capping the number of
+// visible cards. Work on the decoder thread after reserving the original
+// image for disk/Quick Look. Never shrink full-size previews or small icons.
+fn fit_grid(image: &mut ColorImage, render: Render, count: usize) {
+    let pixels = match render {
+        Render::Web => 960 * 600 * WARM_LIMIT[0],
+        Render::Card => 320 * 320 * WARM_LIMIT[1],
+        _ => return,
+    };
+    let allowance = pixels / count.max(1);
+    if image.pixels.len() <= allowance {
+        return;
+    }
+    let [w, h] = image.size;
+    let scale = (allowance as f64 / image.pixels.len() as f64).sqrt();
+    let width = ((w as f64 * scale) as u32).max(1);
+    let height = ((h as f64 * scale) as u32).max(1);
+    let rgba =
+        image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w as u32, h as u32, image.as_raw())
+            .unwrap();
+    let small = image::imageops::thumbnail(&rgba, width, height);
+    *image = ColorImage::from_rgba_premultiplied([width as usize, height as usize], small.as_raw());
 }
 
 fn worker(lane: Lane, queue: Scheduler, out: SyncSender<ResultMsg>) {
@@ -277,7 +318,7 @@ fn worker(lane: Lane, queue: Scheduler, out: SyncSender<ResultMsg>) {
                 }
                 abandoned.get()
             };
-            let (data, stamp, persist) =
+            let (mut data, stamp, persist) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     load_preview(&key, disk.as_deref(), &cancelled)
                 }))
@@ -286,11 +327,12 @@ fn worker(lane: Lane, queue: Scheduler, out: SyncSender<ResultMsg>) {
                 (Some(disk), Some(stamp), Some(kind), Some(Decoded::Pixels(image, n))) => {
                     Some((disk, stamp, kind, Decoded::Pixels(image.clone(), *n)))
                 }
-                (Some(disk), Some(stamp), Some(kind), Some(Decoded::Ready(Content::BlankWeb))) => {
-                    Some((disk, stamp, kind, Decoded::Ready(Content::BlankWeb)))
-                }
                 _ => None,
             };
+            if let Some(Decoded::Pixels(ref mut image, _)) = data {
+                let count = mutex.lock().unwrap().visible[key.render.bucket()];
+                fit_grid(image, key.render, count);
+            }
             if out.send((key.clone(), data, stamp)).is_err() {
                 break;
             }
@@ -384,7 +426,11 @@ impl Cache {
                 visible[key.render.bucket()] += 1;
             }
         }
-        self.limits = std::array::from_fn(|i| visible[i].clamp(WARM_LIMIT[i], MAX_LIMIT[i]));
+        self.limits = [
+            visible[0].max(WARM_LIMIT[0]),
+            visible[1].max(WARM_LIMIT[1]),
+            WARM_LIMIT[2],
+        ];
 
         self.keep.clear();
         let mut current = HashSet::new();
@@ -415,6 +461,7 @@ impl Cache {
         let (mutex, wake) = &*self.scheduler;
         let mut state = mutex.lock().unwrap();
         state.ctx.get_or_insert_with(|| ctx.clone());
+        state.visible = visible;
         state.replace(requests);
         if state.queues.iter().any(|queue| !queue.is_empty()) {
             wake.notify_all();
@@ -462,8 +509,15 @@ impl Cache {
             while let Ok(changed) = monitor.changed.try_recv() {
                 for (key, old) in changed {
                     if self.stamps.get(&key) == Some(&old) {
-                        self.loaded.remove(&key);
-                        self.stamps.remove(&key);
+                        // A single check invalidates all old pages, even those
+                        // currently hidden. Do not discard a freshly decoded page.
+                        self.stamps.retain(|candidate, version| {
+                            if candidate.path == key.path && *version == old {
+                                self.loaded.remove(candidate);
+                                return false;
+                            }
+                            true
+                        });
                     }
                 }
             }
@@ -490,7 +544,7 @@ impl Cache {
                 Decoded::Ready(c) => c,
             };
             self.clock += 1;
-            if self.monitor.is_some() && thumbnail_kind(&key).is_some() {
+            if self.monitor.is_some() && track_version(&key) {
                 self.stamps.insert(key.clone(), stamp);
             }
             self.loaded.insert(key, (self.clock, content));
@@ -518,6 +572,20 @@ impl Cache {
     ) -> Option<&Content> {
         let web_key = (!item.is_dir && html(&item.path)).then(|| self.key(item, Render::Web));
         if let Some(key) = web_key {
+            // In dense grids keep the card visible while fetching its full
+            // resolution screenshot, normally from the existing disk entry.
+            if page.is_some()
+                && matches!(self.loaded.get(&key),
+                Some((_, Content::Picture(t, _))) if t.size() != [960, 600])
+            {
+                let zoom = self.key(item, Render::WebZoom);
+                self.ensure(zoom.clone(), Lane::Web, priority);
+                self.ensure(key.clone(), Lane::Web, priority);
+                return match self.loaded.get(&zoom) {
+                    Some((_, picture @ Content::Picture(..))) => Some(picture),
+                    _ => self.loaded.get(&key).map(|(_, card)| card),
+                };
+            }
             // A failed render falls back to text, using the limit for the view.
             if !matches!(self.loaded.get(&key), Some((_, Content::Other))) {
                 return self.ensure(key, Lane::Web, priority);
@@ -618,12 +686,6 @@ pub fn browser_preview(path: &Path) -> Result<(), String> {
 // Render static markup in a sandboxed child document using a disposable browser
 // profile. Only an explicit browser preview opens the original document.
 fn webpage(path: &Path, big: bool, cancelled: &impl Fn() -> bool) -> Option<Decoded> {
-    use std::{
-        fs,
-        os::windows::process::CommandExt,
-        process::{Command, Stdio},
-        time::{Duration, Instant, SystemTime},
-    };
     if cancelled() {
         return None;
     }
@@ -641,6 +703,51 @@ fn webpage(path: &Path, big: bool, cancelled: &impl Fn() -> bool) -> Option<Deco
     let wrapper = format!(
         r#"<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-src 'self' about:; base-uri 'none'; form-action 'none'"><style>iframe{{border:none;position:fixed;inset:0;width:100%;height:100%;background:white}}</style><iframe sandbox="" srcdoc="{source}"></iframe>"#
     );
+    let start = std::time::Instant::now();
+    confirm_web_capture(cancelled, |retry| {
+        capture_web(&exe, &wrapper, big, start, retry, cancelled)
+    })
+}
+
+// A blank first frame can precede the sandboxed iframe's first paint.
+// Recheck once in a fresh browser profile. A failed or cancelled retry
+// is not evidence that the underlying document is empty.
+fn confirm_web_capture(
+    cancelled: &impl Fn() -> bool,
+    mut capture: impl FnMut(bool) -> Option<Decoded>,
+) -> Option<Decoded> {
+    let mut blank_frames = 0;
+    for retry in [false, true] {
+        if cancelled() {
+            return None;
+        }
+        match capture(retry) {
+            Some(Decoded::Pixels(p, _)) if blank::is_blank_web(&p) => blank_frames += 1,
+            Some(image) => return Some(image),
+            None => {}
+        }
+    }
+    (blank_frames == 2 && !cancelled()).then_some(Decoded::Ready(Content::BlankWeb))
+}
+
+fn capture_web(
+    exe: &Path,
+    wrapper: &str,
+    big: bool,
+    start: std::time::Instant,
+    retry: bool,
+    cancelled: &impl Fn() -> bool,
+) -> Option<Decoded> {
+    use std::{
+        fs,
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        time::{Duration, SystemTime},
+    };
+    let deadline = Duration::from_secs(if retry { 10 } else { 5 });
+    if start.elapsed() >= deadline {
+        return None;
+    }
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()?
@@ -666,6 +773,12 @@ fn webpage(path: &Path, big: bool, cancelled: &impl Fn() -> bool) -> Option<Deco
                 "--no-default-browser-check",
                 "--hide-scrollbars",
                 "--window-size=960,600",
+                "--run-all-compositor-stages-before-draw",
+                if retry {
+                    "--virtual-time-budget=1500"
+                } else {
+                    "--virtual-time-budget=350"
+                },
                 "--disable-gpu",
                 "--host-resolver-rules=MAP * ~NOTFOUND",
                 "--proxy-server=127.0.0.1:1",
@@ -680,28 +793,35 @@ fn webpage(path: &Path, big: bool, cancelled: &impl Fn() -> bool) -> Option<Deco
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let start = Instant::now();
         loop {
             if let Ok(Some(status)) = child.try_wait() {
                 if !status.success() {
+                    #[cfg(test)]
+                    eprintln!("HTML browser exited {status}, retry={retry}");
                     return None;
                 }
                 break;
             }
-            if cancelled() || start.elapsed() > Duration::from_secs(9) {
+            if cancelled() || start.elapsed() >= deadline {
+                #[cfg(test)]
+                eprintln!(
+                    "HTML browser stopped at {:?}, retry={retry}, cancelled={}",
+                    start.elapsed(),
+                    cancelled()
+                );
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        let rendered = raster(BufReader::new(File::open(out).ok()?), big, 1)?;
-        match &rendered {
-            Decoded::Pixels(image, _) if blank::is_blank_web(image) => {
-                Some(Decoded::Ready(Content::BlankWeb))
-            }
-            _ => Some(rendered),
-        }
+        #[cfg(test)]
+        eprintln!(
+            "HTML capture at {:?}, retry={retry}, bytes={:?}",
+            start.elapsed(),
+            fs::metadata(&out).map(|f| f.len())
+        );
+        raster(BufReader::new(File::open(out).ok()?), big, 1)
     })();
     if fs::canonicalize(&root).ok().as_ref() == Some(&real)
         && real.parent() == fs::canonicalize(&base).ok().as_deref()
@@ -922,61 +1042,9 @@ fn raster<R: std::io::BufRead + std::io::Seek>(
     ))
 }
 
-// Read only the necessary XML parts. Never unpack or execute embedded objects.
-fn part(zip: &mut zip::ZipArchive<File>, name: &str, limit: u64) -> Option<String> {
-    let mut text = String::new();
-    zip.by_name(name)
-        .ok()?
-        .take(limit)
-        .read_to_string(&mut text)
-        .ok()?;
-    Some(text)
-}
-fn office(path: &Path, suffix: &str, big: bool) -> Option<Content> {
-    if suffix == "zip" && !big {
-        return None;
-    }
-    let mut zip = zip::ZipArchive::new(File::open(path).ok()?).ok()?;
-    let limit = if big { 2 << 20 } else { 128 << 10 };
-    match suffix {
-        "zip" => Some(Content::Text(
-            zip.file_names()
-                .take(500)
-                .map(|s| s.chars().take(256).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )),
-        "xlsx" => {
-            let names = part(&mut zip, "xl/sharedStrings.xml", limit).unwrap_or_default();
-            let table = xml_rows(&names, &[], true, 8192)
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
-            let sheet = part(&mut zip, "xl/worksheets/sheet1.xml", limit)?;
-            Some(Content::Sheet(xml_rows(
-                &sheet,
-                &table,
-                false,
-                if big { 800 } else { 6 },
-            )))
-        }
-        "docx" => Some(Content::Text(xml_text(
-            &part(&mut zip, "word/document.xml", limit)?,
-            if big { 131072 } else { 1024 },
-        ))),
-        _ => {
-            let mut text = String::new();
-            for n in 1..=if big { 40 } else { 1 } {
-                let Some(xml) = part(&mut zip, &format!("ppt/slides/slide{n}.xml"), 256 << 10)
-                else {
-                    break;
-                };
-                text.push_str(&format!("—  {n}  —\n{}\n", xml_text(&xml, 8192)));
-            }
-            (!text.is_empty()).then_some(Content::Text(text))
-        }
-    }
-}
+#[path = "preview_office.rs"]
+mod package;
+use package::office;
 use quick_xml::{events::Event, Reader};
 fn collect_text(e: Event<'_>, out: &mut String) {
     match e {
@@ -1291,11 +1359,43 @@ pub mod media {
         assert_eq!(commands.pop(), None);
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum VideoIssue {
+        TooLarge,
+        Decode,
+    }
+
+    impl VideoIssue {
+        pub fn notice(self) -> &'static str {
+            match self {
+                Self::TooLarge => "视频尺寸超出预览上限 · 仅音频模式",
+                Self::Decode => "无法解码画面 · 仅音频模式",
+            }
+        }
+    }
+
+    impl From<windows::core::Error> for VideoIssue {
+        fn from(_: windows::core::Error) -> Self {
+            Self::Decode
+        }
+    }
+
+    fn frame_size(w: usize, h: usize) -> Result<(), VideoIssue> {
+        if w == 0 || h == 0 {
+            Err(VideoIssue::Decode)
+        } else if w > 4096 || h > 4096 || w * h > 9_000_000 {
+            Err(VideoIssue::TooLarge)
+        } else {
+            Ok(())
+        }
+    }
+
     pub struct FrameData {
         pub playing: bool,
         pub position: i64,
         pub duration: i64,
         pub failed: bool,
+        pub video_issue: Option<VideoIssue>,
         pub image: Option<ColorImage>,
     }
     pub struct Playback {
@@ -1330,6 +1430,7 @@ pub mod media {
                     position: 0,
                     duration: 0,
                     failed: false,
+                    video_issue: None,
                     image: None,
                 },
                 picture: None,
@@ -1338,7 +1439,9 @@ pub mod media {
         pub fn poll(&mut self, ctx: &Context) {
             match self.frames.try_recv() {
                 Ok(mut data) => {
-                    if let Some(i) = data.image.take() {
+                    if data.video_issue.is_some() {
+                        self.picture = None;
+                    } else if let Some(i) = data.image.take() {
                         if let Some(texture) = &mut self.picture {
                             texture.set(i, TextureOptions::LINEAR)
                         } else {
@@ -1378,6 +1481,7 @@ pub mod media {
         player.SetSource(&source)?;
         let session = player.PlaybackSession()?;
         let mut stream = if video { Video::open(&wide).ok() } else { None };
+        let mut video_issue = (video && stream.is_none()).then_some(VideoIssue::Decode);
         let mut pos = -1;
         let mut idle = 0;
         // Dropping the playback panel releases the only strong owner.
@@ -1410,7 +1514,18 @@ pub mod media {
             }
             let playing = session.PlaybackState()? == MediaPlaybackState::Playing;
             let position = session.Position()?.Duration;
-            let image = stream.as_mut().and_then(|v| v.frame(position));
+            let previous_issue = video_issue;
+            let image = match stream.as_mut().map(|v| v.frame(position)) {
+                Some(Err(reason)) => {
+                    // Audio and seeking remain usable even if the video decoder
+                    // has permanently failed. Stop requesting frames in that case.
+                    stream = None;
+                    video_issue = Some(reason);
+                    None
+                }
+                Some(Ok(frame)) => frame,
+                None => None,
+            };
             let next = (position / 300_000) * 2 + playing as i64;
             if duration == 0 {
                 idle += 1;
@@ -1420,13 +1535,14 @@ pub mod media {
             } else {
                 idle = 0;
             }
-            if cmd.is_some() || next != pos || image.is_some() {
+            if cmd.is_some() || next != pos || image.is_some() || video_issue != previous_issue {
                 if out
                     .send(FrameData {
                         playing,
                         position,
                         duration,
                         failed: false,
+                        video_issue,
                         image,
                     })
                     .is_err()
@@ -1446,6 +1562,7 @@ pub mod media {
         reader: IMFSourceReader,
         last: i64,
         done: bool,
+        presented: bool,
     }
     const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     impl Video {
@@ -1464,6 +1581,7 @@ pub mod media {
                     reader,
                     last: -1,
                     done: false,
+                    presented: false,
                 })
             }
         }
@@ -1479,57 +1597,59 @@ pub mod media {
                 }
             }
         }
-        fn frame(&mut self, t: i64) -> Option<ColorImage> {
+        fn frame(&mut self, t: i64) -> Result<Option<ColorImage>, VideoIssue> {
             if self.done || t <= self.last {
-                return None;
+                return Ok(None);
             }
             unsafe {
                 for _ in 0..8 {
                     let mut sample = None;
                     let mut flags = 0;
-                    if self
-                        .reader
-                        .ReadSample(
-                            STREAM,
-                            0,
-                            None,
-                            Some(&mut flags),
-                            Some(&mut self.last),
-                            Some(&mut sample),
-                        )
-                        .is_err()
-                        || flags & 3 != 0
-                    {
+                    self.reader.ReadSample(
+                        STREAM,
+                        0,
+                        None,
+                        Some(&mut flags),
+                        Some(&mut self.last),
+                        Some(&mut sample),
+                    )?;
+                    if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                        return Err(VideoIssue::Decode);
+                    }
+                    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                         self.done = true;
-                        return None;
+                        if sample.is_none() {
+                            return if self.presented {
+                                Ok(None)
+                            } else {
+                                Err(VideoIssue::Decode)
+                            };
+                        }
                     }
                     let Some(sample) = sample else { continue };
-                    if self.last + 400_000 < t {
+                    if !self.done && self.last.saturating_add(400_000) < t {
                         continue;
                     }
-                    let fmt = self.reader.GetCurrentMediaType(STREAM).ok()?;
-                    let dim = fmt.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+                    let fmt = self.reader.GetCurrentMediaType(STREAM)?;
+                    let dim = fmt.GetUINT64(&MF_MT_FRAME_SIZE)?;
                     let (w, h) = ((dim >> 32) as usize, dim as u32 as usize);
-                    if w == 0 || h == 0 || w > 4096 || h > 4096 || w * h > 9_000_000 {
-                        self.done = true;
-                        return None;
-                    }
+                    frame_size(w, h)?;
                     let stride = fmt
                         .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                         .unwrap_or((w * 4) as u32) as i32;
                     let pitch = stride.unsigned_abs() as usize;
                     if pitch < 4 * w || pitch > 1 << 18 {
-                        return None;
+                        return Err(VideoIssue::Decode);
                     }
-                    let buf = sample.ConvertToContiguousBuffer().ok()?;
+                    let buf = sample.ConvertToContiguousBuffer()?;
                     let mut src = std::ptr::null_mut();
                     let mut len = 0;
-                    buf.Lock(&mut src, None, Some(&mut len)).ok()?;
+                    buf.Lock(&mut src, None, Some(&mut len))?;
                     // The decoder owns this allocation only until Unlock. Validate
                     // the full row stride and copy into a capped display buffer.
                     if src.is_null() || (len as usize) < pitch * h {
                         let _ = buf.Unlock();
-                        return None;
+                        return Err(VideoIssue::Decode);
                     }
                     let pixels = std::slice::from_raw_parts(src, len as usize);
                     let step = (w.max(h) / 1000).max(1);
@@ -1547,13 +1667,58 @@ pub mod media {
                         }
                     }
                     let _ = buf.Unlock();
-                    return Some(ColorImage {
+                    self.presented = true;
+                    return Ok(Some(ColorImage {
                         size: [a, b],
                         pixels: out,
-                    });
+                    }));
                 }
             }
-            None
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn oversized_frames_offer_audio_instead_of_a_frozen_picture() {
+        assert_eq!(frame_size(3840, 2160), Ok(()));
+        assert_eq!(frame_size(4096, 2160), Ok(()));
+        assert_eq!(frame_size(3000, 3000), Ok(()));
+        assert_eq!(frame_size(0, 1080), Err(VideoIssue::Decode));
+        for (w, h) in [(5120, 2880), (2160, 4097), (3001, 3000)] {
+            assert_eq!(frame_size(w, h), Err(VideoIssue::TooLarge));
+        }
+        let ctx = Context::default();
+        let (tx, frames) = mpsc::sync_channel(1);
+        let frame = |issue| FrameData {
+            playing: true,
+            position: 123,
+            duration: 999,
+            failed: false,
+            image: None,
+            video_issue: issue,
+        };
+        let mut player = Playback {
+            cmd: Arc::default(),
+            frames,
+            data: frame(None),
+            picture: Some(ctx.load_texture(
+                "last-frame",
+                ColorImage::new([1, 1], egui::Color32::WHITE),
+                TextureOptions::LINEAR,
+            )),
+        };
+        tx.send(frame(None)).unwrap();
+        player.poll(&ctx);
+        assert!(
+            player.picture.is_some(),
+            "a temporary gap preserves the last frame"
+        );
+        for issue in [VideoIssue::TooLarge, VideoIssue::Decode] {
+            tx.send(frame(Some(issue))).unwrap();
+            player.poll(&ctx);
+            assert!(player.picture.is_none());
+            assert!(player.data.playing && !player.data.failed);
+            assert!(player.data.video_issue.unwrap().notice().contains("仅音频"));
         }
     }
 }
@@ -1770,6 +1935,248 @@ mod tests {
         }
         cache.finish_frame(&ctx);
         assert_eq!(cache.loaded.len(), WARM_LIMIT[Render::Web.bucket()]);
+    }
+
+    #[test]
+    fn every_visible_card_advances_past_the_queue_limit_without_scrolling() {
+        let ctx = Context::default();
+        for (suffix, count, lane, render) in [
+            ("lnk", 201usize, Lane::Image, Render::Card),
+            ("html", 121, Lane::Web, Render::Web),
+        ] {
+            let items: Vec<_> = (0..count)
+                .map(|i| Item {
+                    path: format!("sample-{i}.{suffix}").into(),
+                    ..Default::default()
+                })
+                .collect();
+            let (mut cache, tx) = Cache::channel();
+            // Simulate a fixed viewport, with no hover changes or scrolling.
+            for _ in 0..count.div_ceil(96usize) {
+                for item in &items {
+                    cache.get(item, None);
+                }
+                cache.finish_frame(&ctx);
+                let work =
+                    std::mem::take(&mut cache.scheduler.0.lock().unwrap().queues[lane as usize]);
+                assert!(!work.is_empty() && work.len() <= 96);
+                for key in work {
+                    assert!(!cache.loaded.contains_key(&key));
+                    tx.send((
+                        key,
+                        Some(Decoded::Ready(Content::Text("loaded".into()))),
+                        None,
+                    ))
+                    .unwrap();
+                    cache.poll(&ctx);
+                }
+            }
+            for item in &items {
+                assert!(matches!(cache.get(item, None), Some(Content::Text(_))));
+            }
+            cache.finish_frame(&ctx);
+            assert!(cache.scheduler.0.lock().unwrap().wanted.is_empty());
+            cache.finish_frame(&ctx);
+            assert_eq!(cache.loaded.len(), WARM_LIMIT[render.bucket()]);
+        }
+    }
+
+    #[test]
+    fn dense_grid_caps_pixels_and_keeps_card_visible_until_web_zoom_is_ready() {
+        let web = || ColorImage::new([960, 600], egui::Color32::GREEN);
+        let mut frame = web();
+        fit_grid(&mut frame, Render::Web, 120);
+        assert!(frame.pixels.len() * 120 <= 960 * 600 * WARM_LIMIT[0]);
+        let mut icon = ColorImage::new([96, 96], egui::Color32::BLUE);
+        fit_grid(&mut icon, Render::Card, 200);
+        assert_eq!(icon.size, [96, 96]);
+        let mut picture = ColorImage::new([320, 320], egui::Color32::BLUE);
+        fit_grid(&mut picture, Render::Card, 256);
+        assert!(picture.pixels.len() * 256 <= 320 * 320 * WARM_LIMIT[1]);
+
+        let ctx = Context::default();
+        let (mut cache, tx) = Cache::channel();
+        let item = Item {
+            path: "dense.html".into(),
+            ..Item::default()
+        };
+        let thumb = ctx.load_texture("small", frame, TextureOptions::LINEAR);
+        cache.loaded.insert(
+            cache.key(&item, Render::Web),
+            (1, Content::Picture(thumb.clone(), 1)),
+        );
+        assert!(
+            matches!(cache.get(&item, Some(0)), Some(Content::Picture(t, _)) if t.id() == thumb.id())
+        );
+        cache.finish_frame(&ctx);
+        tx.send((
+            cache.key(&item, Render::WebZoom),
+            Some(Decoded::Pixels(web(), 1)),
+            None,
+        ))
+        .unwrap();
+        cache.poll(&ctx);
+        assert!(
+            matches!(cache.get(&item, Some(0)), Some(Content::Picture(t, _)) if t.size() == [960,600])
+        );
+        assert!(
+            matches!(cache.get(&item, None), Some(Content::Picture(t, _)) if t.id() == thumb.id())
+        );
+    }
+
+    #[test]
+    fn blank_first_frame_retries_once_and_cancellation_never_confirms_blank() {
+        use egui::Color32;
+        let screen = |color| Some(Decoded::Pixels(ColorImage::new([4, 4], color), 1));
+        let mut attempts = Vec::new();
+        let image = confirm_web_capture(&|| false, |retry| {
+            attempts.push(retry);
+            screen(if retry {
+                Color32::GREEN
+            } else {
+                Color32::WHITE
+            })
+        });
+        assert!(matches!(image, Some(Decoded::Pixels(..))));
+        assert_eq!(attempts, [false, true]);
+        let mut calls = 0;
+        let both_blank = confirm_web_capture(&|| false, |_| {
+            calls += 1;
+            screen(Color32::WHITE)
+        });
+        assert_eq!(calls, 2);
+        assert!(matches!(
+            both_blank,
+            Some(Decoded::Ready(Content::BlankWeb))
+        ));
+        let missing_first =
+            confirm_web_capture(
+                &|| false,
+                |retry| {
+                    if retry {
+                        screen(Color32::GREEN)
+                    } else {
+                        None
+                    }
+                },
+            );
+        assert!(matches!(missing_first, Some(Decoded::Pixels(..))));
+        assert!(confirm_web_capture(&|| false, |retry| {
+            if retry {
+                screen(Color32::WHITE)
+            } else {
+                None
+            }
+        })
+        .is_none());
+        let stopped = std::cell::Cell::new(false);
+        assert!(confirm_web_capture(&|| stopped.get(), |retry| {
+            assert!(!retry);
+            stopped.set(true);
+            screen(Color32::WHITE)
+        })
+        .is_none());
+        assert!(confirm_web_capture(&|| false, |retry| {
+            if retry {
+                None
+            } else {
+                screen(Color32::WHITE)
+            }
+        })
+        .is_none());
+        assert!(confirm_web_capture(&|| false, |retry| {
+            assert!(!retry);
+            screen(Color32::BLUE)
+        })
+        .is_some());
+    }
+
+    #[test]
+    #[ignore = "requires a local browser and independent cold captures"]
+    fn repeated_travel_journal_captures_show_real_content() {
+        crate::library::tests::fixture(|dir| {
+            let mut lib = crate::Library::load(&dir.join("cfg"), &dir.join("vault"));
+            crate::samples(&mut lib);
+            let path = lib.root.join("山谷旅行.html");
+            assert!(std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("TRAVEL JOURNAL"));
+            for attempt in 1..=5 {
+                let capture = webpage(&path, true, &|| false)
+                    .unwrap_or_else(|| panic!("no screenshot on cold capture {attempt}"));
+                let Decoded::Pixels(image, _) = capture else {
+                    panic!("two blank frames on cold capture {attempt}")
+                };
+                assert_eq!(image.size, [960, 600]);
+                assert!(image
+                    .pixels
+                    .iter()
+                    .any(|pixel| pixel.r() < 80 && pixel.g() > pixel.r()));
+                assert!(image
+                    .pixels
+                    .iter()
+                    .any(|pixel| pixel.g() > 165 && pixel.g() > pixel.r().saturating_add(15)));
+            }
+        });
+    }
+
+    #[test]
+    fn a_same_second_csv_edit_refreshes_card_and_invalidates_hidden_pages() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+        crate::library::tests::fixture(|dir| {
+            let file = dir.join("report.csv");
+            let write = |text, millis| {
+                std::fs::write(&file, text).unwrap();
+                let t =
+                    UNIX_EPOCH + Duration::from_secs(1_760_000_000) + Duration::from_millis(millis);
+                File::options()
+                    .write(true)
+                    .open(&file)
+                    .unwrap()
+                    .set_modified(t)
+                    .unwrap();
+            };
+            write("100", 100);
+            let item = Item::from_path(&file);
+            let ctx = Context::default();
+            let mut cache = Cache::default();
+            let disk = dir.join("preview-cache-v1");
+            cache.use_disk(disk.clone());
+            let wait = |cache: &mut Cache, page: Option<u32>, value: &str| {
+                let start = Instant::now();
+                loop {
+                    cache.poll(&ctx);
+                    let ready = matches!(cache.get(&item, page),
+                        Some(Content::Sheet(rows)) if rows[0][0] == value);
+                    cache.finish_frame(&ctx);
+                    if ready {
+                        break;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(8));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            wait(&mut cache, Some(0), "100");
+            wait(&mut cache, Some(1), "100");
+            wait(&mut cache, None, "100");
+            write("900", 700);
+            let after = Item::from_path(&file);
+            assert_eq!((item.size, item.modified), (after.size, after.modified));
+            wait(&mut cache, None, "900");
+            for page in [0, 1] {
+                assert!(!cache
+                    .loaded
+                    .contains_key(&cache.key(&item, Render::Full(page))));
+            }
+            wait(&mut cache, Some(0), "900");
+            write("500", 800);
+            wait(&mut cache, Some(0), "500");
+            assert!(!cache.loaded.contains_key(&cache.key(&item, Render::Card)));
+            assert!(
+                !disk.exists(),
+                "document contents must stay out of the disk cache"
+            );
+        });
     }
 
     #[test]

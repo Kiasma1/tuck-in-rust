@@ -28,7 +28,7 @@ pub enum Action {
     Recycle(Vec<PathBuf>),
     Tag(Vec<PathBuf>, String),
     Drag(Vec<PathBuf>),
-    Filter(String),
+    Filter,
     Refresh,
 }
 #[derive(Default, PartialEq, Eq, Copy, Clone)]
@@ -84,8 +84,68 @@ struct Look {
     #[cfg(windows)]
     media: Option<crate::preview::media::Playback>,
 }
+const FILTERS: [&str; 9] = [
+    "全部",
+    "文件夹",
+    "文档",
+    "图片",
+    "视频",
+    "音频",
+    "压缩包",
+    "应用",
+    "其他",
+];
+
+#[derive(Default, Debug, PartialEq)]
+pub(super) enum DirectoryState {
+    #[default]
+    Ready,
+    Loading,
+    Partial(usize),
+    Failed(std::io::ErrorKind),
+}
+
+impl DirectoryState {
+    pub(super) fn accept(
+        &mut self,
+        result: std::io::Result<crate::library::DirectoryListing>,
+    ) -> Vec<Item> {
+        match result {
+            Ok(listing) => {
+                *self = if listing.skipped == 0 {
+                    Self::Ready
+                } else {
+                    Self::Partial(listing.skipped)
+                };
+                listing.items
+            }
+            Err(error) => {
+                *self = Self::Failed(error.kind());
+                Vec::new()
+            }
+        }
+    }
+
+    pub(super) fn blocked(&self) -> bool {
+        matches!(self, Self::Loading | Self::Failed(_))
+    }
+
+    fn message(&self) -> String {
+        use std::io::ErrorKind;
+        match self {
+            Self::Ready => String::new(),
+            Self::Loading => tr("正在加载…"),
+            Self::Partial(count) => format!("有 {count} 个项目无法读取，列表可能不完整"),
+            Self::Failed(ErrorKind::PermissionDenied) => "没有读取此文件夹的权限".into(),
+            Self::Failed(ErrorKind::NotFound) => "找不到此文件夹，请检查目录路径或磁盘连接".into(),
+            Self::Failed(_) => "无法读取此文件夹，请检查访问权限或磁盘连接".into(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Files {
+    pub(super) directory: DirectoryState,
     cache: Cache,
     groups: groups::Store,
     #[cfg(windows)]
@@ -103,6 +163,7 @@ pub struct Files {
     selected: HashSet<PathBuf>,
     selected_groups: usize,
     anchor: Option<PathBuf>,
+    range_end: Option<PathBuf>,
     mark: Option<(Pos2, HashSet<PathBuf>)>,
     drag_paths: Vec<PathBuf>,
     target: Option<String>,
@@ -649,6 +710,10 @@ impl Files {
         self.drag_area = Some(bounds.expand(3.));
         self.hovered_folder = None;
     }
+    pub(super) fn search_filter(&self) -> &'static str {
+        FILTERS[self.filter]
+    }
+
     pub fn configure(&mut self, linked: bool, subfolders: bool, query: &str, index_status: &str) {
         self.linked = linked;
         self.subfolders = subfolders;
@@ -677,10 +742,10 @@ impl Files {
         self.drag_paths.clear();
         self.signature.clear();
         self.order = FileOrder::default();
-        self.selected.clear();
+        self.clear_selection();
         self.selected_groups = 0;
-        self.anchor = None;
         self.filter = 0;
+        self.directory = DirectoryState::Ready;
     }
     pub(super) fn change_view(&mut self, preserve_drag: bool) {
         let payload = if preserve_drag {
@@ -698,8 +763,18 @@ impl Files {
             || self.mark.is_some()
             || self.dragging()
     }
-    fn anchor_index(&self, items: &[&Item]) -> Option<usize> {
-        let path = self.anchor.as_ref()?;
+    fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+        self.range_end = None;
+    }
+
+    fn focus_path(&self) -> Option<&PathBuf> {
+        self.range_end.as_ref().or(self.anchor.as_ref())
+    }
+
+    fn focus_index(&self, items: &[&Item]) -> Option<usize> {
+        let path = self.focus_path()?;
         items.iter().position(|it| &it.path == path)
     }
     fn selection(&mut self, index: usize, items: &[&Item], mods: Modifiers) {
@@ -707,9 +782,17 @@ impl Files {
         if !mods.command && !mods.ctrl {
             self.selected.clear()
         }
+        self.range_end = None;
         if mods.shift {
-            let a = self.anchor_index(items).unwrap_or(index);
+            // Keep one end fixed. Each arrow press moves the other end, even
+            // after sorting or refreshing the list between key presses.
+            let a = self
+                .anchor
+                .as_ref()
+                .and_then(|path| items.iter().position(|item| &item.path == path))
+                .unwrap_or(index);
             self.anchor = Some(items[a].path.clone());
+            self.range_end = Some(p.clone());
             for ent in &items[a.min(index)..=a.max(index)] {
                 self.selected.insert(ent.path.clone());
             }
@@ -775,7 +858,7 @@ impl Files {
         back: bool,
     ) -> f32 {
         let p = ui.painter();
-        let can_create = !search && (self.linked || back);
+        let can_create = !search && (self.linked || back) && !self.directory.blocked();
         let narrow = !search && r.width() < if can_create { 820. } else { 735. };
         let y = r.top() + 26.;
         let bar_y = if narrow { y + 33. } else { y };
@@ -911,7 +994,7 @@ impl Files {
             }
         }
         let sw = width(p, &stats, 11., false) + 14.;
-        if left + sw < x - 4. {
+        if !self.directory.blocked() && left + sw < x - 4. {
             p.rect_filled(rect(left, y - 8., sw, 17.), 9, gray(43));
             center(p, pos2(left + sw / 2., y), stats, 11., gray(157), false);
         }
@@ -920,20 +1003,7 @@ impl Files {
         if search {
             left = r.left() + 14.;
             top += 7.;
-            for (i, s) in [
-                "全部",
-                "文件夹",
-                "文档",
-                "图片",
-                "视频",
-                "音频",
-                "压缩包",
-                "应用",
-                "其他",
-            ]
-            .iter()
-            .enumerate()
-            {
+            for (i, s) in FILTERS.iter().enumerate() {
                 let label = tr(s);
                 let w = width(p, &label, 11.5, false) + 18.;
                 if left + w > r.right() - 14. {
@@ -964,9 +1034,8 @@ impl Files {
                 );
                 if res.clicked() {
                     self.filter = i;
-                    self.action = Some(Action::Filter((*s).into()));
-                    self.anchor = None;
-                    self.selected.clear();
+                    self.action = Some(Action::Filter);
+                    self.clear_selection();
                 }
                 left += w + 4.;
             }
@@ -1284,8 +1353,13 @@ impl Files {
         );
         #[cfg(windows)]
         let inline = self.inline_player(ui, thumb, ent, hover, list);
+        #[cfg(windows)]
+        let audio_only = inline
+            && self.inline.as_ref().is_some_and(|(_, player)| {
+                !player.data.failed && player.data.video_issue.is_some()
+            });
         #[cfg(not(windows))]
-        let inline = false;
+        let (inline, audio_only) = (false, false);
         if selected && multi {
             let at = thumb.min + vec2(13., 13.);
             p.circle_filled(at, 8., gray(246));
@@ -1327,7 +1401,9 @@ impl Files {
                 true,
             );
             let x = r.right() - if hover { 272. } else { 196. };
-            if r.width() > 402. && !(hover && crate::preview::html(&ent.path)) {
+            if audio_only {
+                text(p, x, y, "仅音频 · 双击外部打开", 10.5, gray(200), false);
+            } else if r.width() > 402. && !(hover && crate::preview::html(&ent.path)) {
                 clipped(
                     p,
                     rect(x, y - 9., 44., 18.),
@@ -1366,6 +1442,18 @@ impl Files {
                 true,
             );
             let y = r.bottom() - 15.;
+            if audio_only {
+                text(
+                    p,
+                    r.left() + side,
+                    y,
+                    "仅音频 · 双击外部打开",
+                    10.5,
+                    gray(200),
+                    false,
+                );
+                return;
+            }
             text(p, r.left() + side, y, &size, 10.5, gray(136), false);
             if width(p, &size, 10.5, false) + width(p, &date, 10.5, false) + 2. * side + 5.
                 < r.width()
@@ -1409,16 +1497,31 @@ impl Files {
             if search { self.query.as_str() } else { "" }
         );
         if self.signature != signature {
-            self.selected.clear();
+            self.clear_selection();
             self.groups.panel = None;
             self.mark = None;
-            self.anchor = None;
             self.signature = signature;
-            if !search {
-                self.filter = 0;
-            }
         }
-        let top = self.header(ui, r, title, items, search, can_back);
+        let mut top = self.header(ui, r, title, items, search, can_back);
+        if !items.is_empty() && matches!(self.directory, DirectoryState::Partial(_)) {
+            clipped(
+                ui.painter(),
+                rect(r.left() + 16., top + 6., r.width() - 104., 22.),
+                &self.directory.message(),
+                12.,
+                Color32::from_rgb(235, 185, 113),
+                false,
+            );
+            if button(
+                ui,
+                rect(r.right() - 74., top + 5., 58., 24.),
+                &tr("重试"),
+                false,
+            ) {
+                self.action = Some(Action::Refresh);
+            }
+            top += 34.;
+        }
         let mut sorted = if search {
             items.iter().collect()
         } else {
@@ -1435,7 +1538,7 @@ impl Files {
         // Switching to list view or reordering the group must not replace a
         // selected tile with its first shortcut or leave a partial selection.
         if self.selected_groups != 0 && self.count_groups(&tiles) < self.selected_groups {
-            self.selected.clear();
+            self.clear_selection();
             self.menu = None;
         }
         if self.selected.len() == 1 {
@@ -1446,11 +1549,18 @@ impl Files {
             self.selected.retain(|p| valid.contains(p));
         }
         if self
+            .range_end
+            .as_ref()
+            .is_some_and(|p| !self.selected.contains(p))
+        {
+            self.range_end = None;
+        }
+        if self
             .anchor
             .as_ref()
             .is_some_and(|p| !self.selected.contains(p))
         {
-            self.anchor = None;
+            self.anchor = self.range_end.take();
         }
         if search && !sorted.is_empty() && self.selected.is_empty() {
             self.selection(0, &sorted, Modifiers::NONE);
@@ -1590,7 +1700,7 @@ impl Files {
             };
             if step != 0 {
                 let idx = self
-                    .anchor_index(&sorted)
+                    .focus_index(&sorted)
                     .map_or(0, |i| i.saturating_add_signed(step))
                     .min(sorted.len() - 1);
                 self.selection(idx, &sorted, mods);
@@ -1600,7 +1710,7 @@ impl Files {
                 self.selected = sorted.iter().map(|i| i.path.clone()).collect();
             }
             if key(Key::Enter) {
-                if let Some(path) = &self.anchor {
+                if let Some(path) = self.focus_path() {
                     if let Some(tile) = tiles.get(path) {
                         self.groups.open(tile, false);
                     } else {
@@ -1613,7 +1723,22 @@ impl Files {
         if sorted.is_empty() {
             let p = area.painter();
             let x = body.center().x;
-            if search {
+            if self.directory != DirectoryState::Ready {
+                let y = body.top() + 94.;
+                center(
+                    p,
+                    pos2(x, y),
+                    self.directory.message(),
+                    13.,
+                    gray(204),
+                    false,
+                );
+                if self.directory != DirectoryState::Loading
+                    && button(&area, rect(x - 37., y + 19., 74., 28.), &tr("重试"), false)
+                {
+                    self.action = Some(Action::Refresh);
+                }
+            } else if search {
                 center(
                     p,
                     pos2(x, body.top() + 58.),
@@ -1741,8 +1866,7 @@ impl Files {
                                 gray(167),
                             );
                             if released && self.groups.merge(&item.path, &self.drag_paths) {
-                                self.selected.clear();
-                                self.anchor = None;
+                                self.clear_selection();
                                 ui.ctx().request_repaint();
                             }
                         }
@@ -1764,8 +1888,7 @@ impl Files {
                                 || resp.clicked() && !mods.ctrl && !mods.shift && !mods.command
                             {
                                 self.groups.open(t, resp.secondary_clicked());
-                                self.selected.clear();
-                                self.anchor = None;
+                                self.clear_selection();
                             } else if resp.clicked() {
                                 self.selection(i, &sorted, mods);
                             }
@@ -1885,8 +2008,7 @@ impl Files {
                         && ui.rect_contains_pointer(body)
                     {
                         if !mods.command && !mods.ctrl {
-                            self.selected.clear();
-                            self.anchor = None;
+                            self.clear_selection();
                         }
                         self.mark =
                             Some((pointer.unwrap() - origin.to_vec2(), self.selected.clone()));
@@ -1903,6 +2025,7 @@ impl Files {
                         }
                         if let Some(path) = last {
                             self.anchor = Some(path.clone());
+                            self.range_end = None;
                         }
                         shape(
                             ui.painter(),
@@ -1921,7 +2044,7 @@ impl Files {
             self.mark = None;
         }
         if key(Key::Space) && (!search || !ui.ctx().wants_keyboard_input()) {
-            if let Some(i) = hover_idx.or_else(|| self.anchor_index(&sorted)) {
+            if let Some(i) = hover_idx.or_else(|| self.focus_index(&sorted)) {
                 if let Some(tile) = sorted.get(i).and_then(|item| tiles.get(&item.path)) {
                     self.groups.open(tile, false);
                 } else {
@@ -1950,8 +2073,7 @@ impl Files {
             let stat = tr("已选 {n} 项").replace("{n}", &self.selected.len().to_string());
             text(p, x, y, stat, 11., gray(245), true);
             if button(ui, rect(x + 84., y - 11., 78., 22.), &tr("取消选择"), false) {
-                self.selected.clear();
-                self.anchor = None;
+                self.clear_selection();
             }
             if !self.linked
                 && !search
@@ -1986,7 +2108,9 @@ impl Files {
             } else {
                 tr("单目录标签索引")
             };
-            let hint = tr(if search {
+            let hint = tr(if self.directory.blocked() {
+                "读入目录后可以添加文件夹和拖入文件"
+            } else if search {
                 "↑↓ 选择 · 回车打开 · 空格快速预览 · 拖动任意行直接拖入微信 / 桌面 / 软件"
             } else if self.selected_groups > 0 {
                 GROUP_DELETE_HINT
@@ -2011,6 +2135,7 @@ impl Files {
         }
         if enabled
             && (self.linked || can_back)
+            && !self.directory.blocked()
             && !search
             && !was_dragging
             && hover_idx.is_none()
@@ -2031,11 +2156,16 @@ impl Files {
             self.popup(ui, r, &sorted, search, &tiles, file_colors);
             self.expanded_group(ui, r, &tiles);
         }
+        let action = pending.or_else(|| self.action.take());
         #[cfg(windows)]
-        if !self.inline_visible || self.groups.panel.is_some() || self.look.is_some() {
+        if !self.inline_visible
+            || self.groups.panel.is_some()
+            || self.look.is_some()
+            || matches!((&action, &self.inline), (Some(Action::Open(file)), Some((playing, _))) if file == playing)
+        {
             self.inline = None;
         }
-        pending.or_else(|| self.action.take())
+        action
     }
     fn popup(
         &mut self,
@@ -2295,6 +2425,10 @@ impl Files {
                 );
                 if button(ui, rect(x - 136., y - 13., 50., 26.), &tr("打开"), false) {
                     self.action = Some(Action::Open(file.path.clone()));
+                    #[cfg(windows)]
+                    if look.media.is_some() {
+                        close = true;
+                    }
                 }
                 if button(ui, rect(x - 81., y - 13., 50., 26.), &tr("定位"), false) {
                     self.action = Some(Action::Reveal(file.path.clone()));
@@ -2359,25 +2493,34 @@ impl Files {
                             inner.width(),
                             inner.height() - 45.,
                         );
-                        if let Some(pic) = &media.picture {
+                        let data = &media.data;
+                        let bar_y = inner.bottom() - 16.;
+                        let notice = if data.failed {
+                            Some("无法播放此文件")
+                        } else {
+                            data.video_issue.map(|issue| issue.notice())
+                        };
+                        if let Some(message) = notice {
+                            let mid = video_box.center();
+                            center(p, mid - vec2(0., 21.), message, 12., gray(205), false);
+                            if button(
+                                ui,
+                                Rect::from_center_size(mid + vec2(0., 15.), vec2(132., 28.)),
+                                "用系统播放器打开",
+                                false,
+                            ) {
+                                self.action = Some(Action::Open(file.path.clone()));
+                                close = true;
+                            }
+                            if data.failed {
+                                return;
+                            }
+                        } else if let Some(pic) = &media.picture {
                             photo(p, video_box, pic, false)
                         } else {
                             let thumb =
                                 Rect::from_center_size(video_box.center(), vec2(250., 150.));
                             thumbnail(p, thumb, file, self.cache.get(file, None), true);
-                        }
-                        let data = &media.data;
-                        let bar_y = inner.bottom() - 16.;
-                        if data.failed {
-                            center(
-                                p,
-                                pos2(inner.center().x, bar_y),
-                                tr("无法播放此文件，请使用「打开」查看。"),
-                                12.,
-                                gray(190),
-                                false,
-                            );
-                            return;
                         }
                         if button(
                             ui,
@@ -2589,26 +2732,33 @@ mod tests {
         enabled: bool,
         key: Key,
     ) -> Option<Action> {
+        panel_input(files, items, search, false, enabled, key, Modifiers::NONE)
+    }
+
+    fn panel_input(
+        files: &mut Files,
+        items: &[Item],
+        search: bool,
+        back: bool,
+        enabled: bool,
+        key: Key,
+        modifiers: Modifiers,
+    ) -> Option<Action> {
         let bounds = rect(0., 0., 960., 640.);
         let input = RawInput {
             screen_rect: Some(bounds),
+            modifiers,
             events: vec![Event::Key {
                 key,
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: Modifiers::NONE,
+                modifiers,
             }],
             ..Default::default()
         };
         let mut action = None;
-        let ctx = Context::default();
-        let mut fonts = FontDefinitions::default();
-        fonts.families.insert(
-            FontFamily::Name("bold".into()),
-            fonts.families[&FontFamily::Proportional].clone(),
-        );
-        ctx.set_fonts(fonts);
+        let ctx = panel_context();
         let _ = ctx.run(input, |ctx| {
             CentralPanel::default().show(ctx, |ui| {
                 if !enabled {
@@ -2621,12 +2771,185 @@ mod tests {
                     items,
                     &[],
                     search,
-                    false,
+                    back,
                     &HashMap::new(),
                 );
             });
         });
         action
+    }
+
+    fn panel_context() -> Context {
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        fonts.families.insert(
+            FontFamily::Name("bold".into()),
+            fonts.families[&FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
+    #[test]
+    fn unavailable_folder_accepts_retry_without_creating_a_folder_or_collecting() {
+        let ctx = panel_context();
+        let mut files = Files {
+            directory: DirectoryState::Failed(std::io::ErrorKind::NotFound),
+            linked: true,
+            ..Default::default()
+        };
+        let bounds = rect(0., 0., 960., 640.);
+        let pos = pos2(480., 180.);
+        let mut action = None;
+        for pressed in [None, Some(true), Some(false)] {
+            let mut input = RawInput {
+                screen_rect: Some(bounds),
+                events: vec![Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            if let Some(pressed) = pressed {
+                input.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    action = files.ui(
+                        ui,
+                        bounds,
+                        "offline",
+                        &[],
+                        &[],
+                        false,
+                        false,
+                        &HashMap::new(),
+                    );
+                });
+            });
+        }
+        assert!(matches!(action, Some(Action::Refresh)));
+    }
+
+    #[test]
+    fn directory_failure_and_partial_results_clear_only_after_a_successful_read() {
+        use crate::library::DirectoryListing;
+        use std::io::ErrorKind;
+        let mut state = DirectoryState::Loading;
+        assert!(state.blocked());
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::NotFound,
+            ErrorKind::Other,
+        ] {
+            let items = state.accept(Err(kind.into()));
+            assert!(items.is_empty() && state.blocked());
+            assert_eq!(state, DirectoryState::Failed(kind));
+            assert!(!state.message().is_empty());
+        }
+        for count in 0..=1 {
+            let items = state.accept(Ok(DirectoryListing {
+                items: vec![Item::default(); count],
+                skipped: 2,
+            }));
+            assert_eq!(items.len(), count);
+            assert_eq!(state, DirectoryState::Partial(2));
+            assert!(state.message().contains('2'));
+        }
+        assert!(state
+            .accept(Ok(DirectoryListing {
+                items: vec![],
+                skipped: 0
+            }))
+            .is_empty());
+        assert_eq!(state, DirectoryState::Ready);
+        assert!(!state.blocked());
+    }
+
+    #[test]
+    fn search_folder_uses_directory_navigation_and_back_keeps_the_query_and_filter() {
+        let mut files = Files {
+            filter: 1,
+            ..Default::default()
+        };
+        let view = crate::View::Search;
+        let root = Item {
+            path: "match".into(),
+            is_dir: true,
+            ..Item::default()
+        };
+        let child = Item {
+            path: root.path.join("report.pdf"),
+            ..Item::default()
+        };
+        let mut path = Vec::new();
+        files.configure(false, true, "match", "");
+        for _ in 0..2 {
+            let results = view.search_results(&path);
+            assert!(results);
+            assert!(matches!(
+                panel_key(&mut files, std::slice::from_ref(&root), results, true, Key::Enter),
+                Some(Action::Open(p)) if p == root.path
+            ));
+            path.push(root.path.clone());
+            let results = view.search_results(&path);
+            assert!(!results);
+            files.configure(true, true, "match", "");
+            // Opening a directory must not automatically select its first entry
+            // as if it were a global search match.
+            assert!(panel_input(
+                &mut files,
+                std::slice::from_ref(&child),
+                results,
+                true,
+                true,
+                Key::Enter,
+                Modifiers::NONE
+            )
+            .is_none());
+            path.pop();
+            files.configure(false, true, "match", "");
+            assert_eq!(files.query, "match");
+            assert_eq!(files.search_filter(), "文件夹");
+        }
+    }
+
+    #[test]
+    fn shift_arrows_extend_reverse_and_follow_the_moving_path_across_sort() {
+        let items = ["a.txt", "b.txt", "c.txt", "d.txt"].map(|p| Item {
+            path: p.into(),
+            ..Default::default()
+        });
+        let mut files = Files {
+            mode: Mode::List,
+            sort: Some((0, false)),
+            ..Default::default()
+        };
+        panel_key(&mut files, &items, false, true, Key::ArrowDown);
+        let shift = |files: &mut Files, key| {
+            panel_input(files, &items, false, false, true, key, Modifiers::SHIFT);
+        };
+        for (key, expected) in [(Key::ArrowDown, 2), (Key::ArrowDown, 3), (Key::ArrowUp, 2)] {
+            shift(&mut files, key);
+            let paths: HashSet<_> = items[..expected].iter().map(|i| i.path.clone()).collect();
+            assert_eq!(files.selected, paths);
+            assert_eq!(files.anchor.as_ref(), Some(&items[0].path));
+            assert_eq!(files.focus_path(), Some(&items[expected - 1].path));
+        }
+        files.sort = Some((0, true));
+        shift(&mut files, Key::ArrowUp);
+        assert_eq!(files.selected.len(), 3);
+        assert!(matches!(
+            panel_key(&mut files, &items, false, true, Key::Enter),
+            Some(Action::Open(p)) if p == items[2].path
+        ));
+        // Losing the moving endpoint falls back to the fixed anchor.
+        assert!(matches!(
+            panel_key(&mut files, &items[..2], false, true, Key::Enter),
+            Some(Action::Open(p)) if p == items[0].path
+        ));
     }
 
     #[test]

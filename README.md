@@ -2,7 +2,7 @@
 
 **把常用文件夹放在屏幕边缘。** 鼠标移到左侧，展开抽屉。悬停看文件，按空格看内容，拖到文件夹里完成归档。
 
-[下载 v1.6.13 · Windows x64 便携包](https://github.com/Kiasma1/tuck-in-rust/releases/download/v1.6.13/Tuck-In-Rust-1.6.13-win-x64.zip) · [发布说明与校验值](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.13) · [从源码构建](#从源码构建) · [反馈问题](https://github.com/Kiasma1/tuck-in-rust/issues)
+[下载 v1.6.14 · Windows x64 便携包](https://github.com/Kiasma1/tuck-in-rust/releases/download/v1.6.14/Tuck-In-Rust-1.6.14-win-x64.zip) · [发布说明与校验值](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.14) · [从源码构建](#从源码构建) · [反馈问题](https://github.com/Kiasma1/tuck-in-rust/issues)
 
 本项目是 [Rain0916/tuck-in（进来）](https://github.com/Rain0916/tuck-in) 的**非官方 Windows 重写版**。界面设计和交互以 [上游 1.6.0](https://github.com/Rain0916/tuck-in/tree/82242761b8a3545d30422a16fe34dbd249272fc5) 为基础，使用 Rust、egui 和 Windows 系统接口重新实现。感谢 **Rain0916** 开源原作及图标、图形和翻译资源。两个项目独立维护，版本号各自演进。
 
@@ -82,9 +82,11 @@
 ### 搜索、预览和日历
 
 - **搜索**　首次输入搜索词后在后台建立本地索引。应用内新建、移动或还原文件后，下次搜索会自动更新索引，已打开搜索时立即后台更新。扫描跳过部分系统和缓存目录，最多 12 层、42 万条记录，每次最多显示 300 个结果。大磁盘上的结果可能不完整。
-- **键盘操作**　排序或搜索结果刷新后，回车、空格和按住 Shift 选择范围都会跟随原文件。对话框打开时，后台文件面板暂停响应快捷键。
-- **预览**　支持图片、文本、PDF、部分 Office 文档和媒体文件。Excel 预览首张工作表，最多显示前 64 列，无法读取的共享文本标为「（文本不可用）」。CSV 和 TSV 保留引号内的换行。PDF 和音视频效果取决于系统组件。
-- **网页**　本机 Edge 或 Chrome 可为不超过 4 MiB 的 HTML / HTM 生成静态预览。预览限制脚本和外部资源，动态页面可能显示「静态预览为空」。手动点「在浏览器预览」会打开原网页，可能运行脚本并联网，请只打开可信文件。
+- **进入目录**　双击搜索结果中的文件夹，面板切换为目录视图。后退可返回刚才的搜索词和筛选条件。目录无法访问或只读到部分内容时，查看提示并点「重试」。取消拖动或只换标签时会保留搜索索引。
+- **键盘操作**　按住 Shift 连按方向键可扩展选区，反向按可缩小。排序或搜索结果刷新后，选择端点跟随原文件。对话框打开时，后台文件面板暂停响应快捷键。
+- **文档**　可见的文本、表格、Office、PDF 和 ZIP 预览会检查源文件变化。Excel 按工作簿顺序预览首张可见工作表，最多显示前 64 列，无法读取的共享文本标为「（文本不可用）」。PowerPoint 按演示顺序读取幻灯片。CSV 和 TSV 保留引号内的换行。
+- **图片和视频**　密集视图优先分批加载可见缩略图，按空格可查看大图。内嵌视频超出分辨率限制或解码失败时会提示「仅音频」，可选「用系统播放器打开」。PDF 和音视频效果取决于系统组件。
+- **网页**　本机 Edge 或 Chrome 可为不超过 4 MiB 的 HTML / HTM 生成静态预览。首张截图空白或抓取失败时，程序会再试一次。新版自动跳过旧的空白缓存，无需手动清理。预览限制脚本和外部资源，依赖脚本生成内容的网页仍可能显示「静态预览为空」。手动点「在浏览器预览」会打开原网页，可能运行脚本并联网，请只打开可信文件。
 - **万年历**　查看农历、添加待办和定时提醒。打开对话框期间，已到期的提醒会排队等待，跨过午夜后仍会显示。需要提醒时请保持程序运行。开机启动默认关闭。
 
 ## 数据、升级与备份
@@ -155,7 +157,7 @@ cargo test --locked --release --target x86_64-pc-windows-msvc --bin tuck-in
 cargo test --locked --release --target x86_64-pc-windows-msvc --test native --test visual -- --ignored --nocapture --test-threads=1
 
 # 需要本机 Chrome 或 Edge
-cargo test --locked --release --bin tuck-in -- --ignored --test-threads=1 html_css_thumbnail_blocks_scripts html_blank_render_reports_status reused_web_thumbnail_survives_restart
+cargo test --locked --release --bin tuck-in -- --ignored --test-threads=1 html_css_thumbnail_blocks_scripts html_blank_render_reports_status reused_web_thumbnail_survives_restart repeated_travel_journal_captures_show_real_content
 
 # 仅当以下临时目录与项目测试目录位于不同盘时运行
 $env:TUCK_IN_TEST_VOLUME = Join-Path $env:LOCALAPPDATA 'Temp'
@@ -184,7 +186,8 @@ z3 tests/invariants.smt2
 
 | 版本 | 主要变化 |
 | --- | --- |
-| **[1.6.13](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.13)** | 自动收纳核对文件身份、识别连续同名文件，保护映射目录与其他收纳箱。按实际结果统计，增加还原核对、中断恢复和配置备份校验。 |
+| **[1.6.14](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.14)** | HTML 空白复拍和缓存修复、文档更新和 Office 顺序、密集视图缩略图、视频播放提示。区分目录错误和空目录，修复搜索返回、Shift 连选和不必要的重新扫描。 |
+| [1.6.13](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.13) | 自动收纳核对文件身份、识别连续同名文件，保护映射目录与其他收纳箱。按实际结果统计，增加还原核对、中断恢复和配置备份校验。 |
 | [1.6.12](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.12) | 文件后台传输与停止、搜索自动更新、标签改名保留优先级。修复跨日提醒、表格与视频预览、缓存淘汰和应用分组删除。 |
 | [1.6.11](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.11) | 删除前核对文件身份，损坏配置备份恢复，保护其他收纳箱和标签，修复弹窗快捷键、排序后误选和自动收纳重试。 |
 | 1.6.10 | 在当前目录新建文件夹，多选设置或清除独立颜色标记。 |

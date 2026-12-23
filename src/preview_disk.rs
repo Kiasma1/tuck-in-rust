@@ -3,7 +3,7 @@
 //! The path hash only picks a slot. Reads still compare the full identity
 //! record, so a collision cannot show one file's preview under another name.
 
-use super::{Content, Decoded};
+use super::Decoded;
 use egui::ColorImage;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ImageEncoder, ImageFormat, ImageReader, Limits};
@@ -222,18 +222,14 @@ impl DiskCache {
                 path: Cow::Borrowed(path.to_str()?),
                 kind,
                 stamp,
-                blank: actual.blank,
+                // Ignore stale negative results from older releases.
+                blank: false,
             })
         {
             return None;
         }
 
-        let decoded = if actual.blank {
-            if kind != Kind::Web || file_len != 12 + header.len() as u64 {
-                return None;
-            }
-            Decoded::Ready(Content::BlankWeb)
-        } else {
+        let decoded = {
             let [max_width, max_height] = kind.bounds();
             let mut reader = ImageReader::with_format(input, ImageFormat::Png);
             let mut limits = Limits::default();
@@ -272,8 +268,7 @@ impl DiskCache {
             return Ok(());
         }
         let mut payload = Vec::new();
-        let blank = match decoded {
-            Decoded::Ready(Content::BlankWeb) if kind == Kind::Web => true,
+        match decoded {
             Decoded::Pixels(image, 1) => {
                 let [max_width, max_height] = kind.bounds();
                 let [width, height] = image.size;
@@ -294,7 +289,6 @@ impl DiskCache {
                         image::ExtendedColorType::Rgba8,
                     )
                     .map_err(io::Error::other)?;
-                false
             }
             _ => return Ok(()),
         };
@@ -302,7 +296,7 @@ impl DiskCache {
             path: Cow::Borrowed(path.to_str().ok_or(io::ErrorKind::InvalidInput)?),
             kind,
             stamp,
-            blank,
+            blank: false,
         })?;
         let len = (12 + header.len() + payload.len()) as u64;
         if header.len() > HEADER_LIMIT || len > ENTRY_LIMIT || len > self.limit {
@@ -492,7 +486,7 @@ mod tests {
     use std::{fs::FileTimes, time::Duration};
 
     #[test]
-    fn resumes_images_and_blank_web_entries_from_disk() {
+    fn resumes_images_but_ignores_blank_web_entries_from_older_versions() {
         crate::library::tests::fixture(|dir| {
             let photo = dir.join("缓存图.png");
             let web = dir.join("带空格.html");
@@ -505,12 +499,26 @@ mod tests {
             let expected = image.clone();
             let cache = DiskCache::new(root.clone());
             cache.store(&photo, Kind::Photo, photo_stamp, &Decoded::Pixels(image, 1));
+            // A 1.6.13 blank slot was a header with no PNG payload.
+            let header = serde_json::to_vec(&Header {
+                path: Cow::Borrowed(web.to_str().unwrap()),
+                kind: Kind::Web,
+                stamp: web_stamp,
+                blank: true,
+            })
+            .unwrap();
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+            bytes.extend(header);
+            let slot = cache.slot(&web, Kind::Web);
+            fs::write(&slot, &bytes).unwrap();
             cache.store(
                 &web,
                 Kind::Web,
                 web_stamp,
-                &Decoded::Ready(Content::BlankWeb),
+                &Decoded::Ready(super::super::Content::BlankWeb),
             );
+            assert_eq!(fs::read(&slot).unwrap(), bytes);
             drop(cache);
 
             let restarted = DiskCache::new(root);
@@ -520,10 +528,7 @@ mod tests {
             };
             assert_eq!(image.size, expected.size);
             assert_eq!(image.pixels, expected.pixels);
-            assert!(matches!(
-                restarted.load(&web, Kind::Web, web_stamp),
-                Some(Decoded::Ready(Content::BlankWeb))
-            ));
+            assert!(restarted.load(&web, Kind::Web, web_stamp).is_none());
             assert!(restarted.load(&photo, Kind::Web, photo_stamp).is_none());
         });
     }
@@ -541,7 +546,7 @@ mod tests {
                 &source,
                 Kind::Web,
                 before,
-                &Decoded::Ready(Content::BlankWeb),
+                &Decoded::Pixels(ColorImage::new([2, 2], Color32::RED), 1),
             );
             std::thread::sleep(Duration::from_millis(25));
             let mut file = OpenOptions::new().write(true).open(&source).unwrap();
@@ -562,10 +567,10 @@ mod tests {
                     before,
                     &Decoded::Pixels(ColorImage::new([2, 2], Color32::WHITE), 1),
                 );
-                assert!(matches!(
-                    cache.load(&source, Kind::Web, before),
-                    Some(Decoded::Ready(Content::BlankWeb))
-                ));
+                let Some(Decoded::Pixels(image, _)) = cache.load(&source, Kind::Web, before) else {
+                    panic!("original cache entry should survive a stale write");
+                };
+                assert_eq!(image[(0, 0)], Color32::RED);
             }
         });
     }
@@ -579,14 +584,24 @@ mod tests {
             fs::write(&b, b"b").unwrap();
             let stamp = Stamp::read(&a).unwrap();
             let cache = DiskCache::new(dir.join("cache"));
-            cache.store(&a, Kind::Web, stamp, &Decoded::Ready(Content::BlankWeb));
+            cache.store(
+                &a,
+                Kind::Web,
+                stamp,
+                &Decoded::Pixels(ColorImage::new([2, 2], Color32::RED), 1),
+            );
             let slot_a = cache.slot(&a, Kind::Web);
             let slot_b = cache.slot(&b, Kind::Web);
             fs::copy(&slot_a, slot_b).unwrap();
             assert!(cache.load(&b, Kind::Web, stamp).is_none());
             fs::write(&slot_a, b"not a complete entry").unwrap();
             assert!(cache.load(&a, Kind::Web, stamp).is_none());
-            cache.store(&a, Kind::Web, stamp, &Decoded::Ready(Content::BlankWeb));
+            cache.store(
+                &a,
+                Kind::Web,
+                stamp,
+                &Decoded::Pixels(ColorImage::new([2, 2], Color32::RED), 1),
+            );
             assert!(cache.load(&a, Kind::Web, stamp).is_some());
         });
     }

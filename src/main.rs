@@ -175,6 +175,13 @@ enum View {
     Map(usize),
     Search,
 }
+
+impl View {
+    fn search_results(&self, path: &[PathBuf]) -> bool {
+        *self == Self::Search && path.is_empty()
+    }
+}
+
 #[derive(Default)]
 struct Editor {
     idx: Option<usize>,
@@ -190,6 +197,8 @@ struct Shot {
     start: Instant,
     stage_start: Instant,
 }
+type DirectoryReader = std::sync::mpsc::Receiver<std::io::Result<library::DirectoryListing>>;
+
 struct App {
     prefs: Prefs,
     dir: PathBuf,
@@ -200,13 +209,12 @@ struct App {
     pass: bool,
     icons: Icons,
     library: Library,
-    directory: Option<(PathBuf, std::sync::mpsc::Receiver<Vec<Item>>)>,
+    directory: Option<(PathBuf, DirectoryReader)>,
     listed: Option<PathBuf>,
     search: search::Search,
     calendar: calendar::Calendar,
     files: files::Files,
     query: String,
-    filter: String,
     view: View,
     items: Vec<Item>,
     path: Vec<PathBuf>,
@@ -411,7 +419,6 @@ fn main() -> eframe::Result {
                 calendar,
                 files,
                 query: String::new(),
-                filter: "全部".into(),
                 view: View::None,
                 items: vec![],
                 path: vec![],
@@ -646,8 +653,6 @@ impl App {
         if self.view != view || preserve_drag && !self.path.is_empty() {
             if view != View::Search {
                 self.query.clear();
-            } else {
-                self.filter = "全部".into();
             }
             self.view = view;
             self.path.clear();
@@ -668,6 +673,7 @@ impl App {
         if let Some(path) = self.folder().cloned() {
             if self.listed.as_ref() != Some(&path) {
                 self.items.clear();
+                self.files.directory = files::DirectoryState::Loading;
                 self.listed = Some(path.clone());
             }
             if self.directory.as_ref().is_some_and(|(p, _)| p == &path) {
@@ -682,12 +688,14 @@ impl App {
         }
         self.directory = None;
         self.listed = None;
+        self.files.directory = files::DirectoryState::Ready;
         let lib = &self.library;
         self.items = match self.view {
             View::Search => {
                 self.search
                     .ensure_current(self.sandbox.then_some(self.dir.as_path()), &lib.mappings);
-                let accepts = search::matcher(&self.query, &self.filter);
+                let filter = self.files.search_filter();
+                let accepts = search::matcher(&self.query, filter);
                 let mut v: Vec<_> = lib
                     .items
                     .iter()
@@ -703,7 +711,7 @@ impl App {
                     v.iter().map(|it| it.path.clone()).collect();
                 v.extend(
                     self.search
-                        .query(&self.query, &self.filter)
+                        .query(&self.query, filter)
                         .into_iter()
                         .filter(|it| seen.insert(it.path.clone()))
                         .take(300 - v.len()),
@@ -927,8 +935,10 @@ impl App {
                 }
                 label
             };
+            let results = self.view.search_results(&self.path);
+            let linked = matches!(self.view, View::Map(_)) || self.view == View::Search && !results;
             let folder_target = self.drop_folder.clone().or_else(|| {
-                if matches!(self.view, View::Map(_)) && r.contains(pointer) {
+                if linked && !self.files.directory.blocked() && r.contains(pointer) {
                     self.folder().cloned()
                 } else {
                     None
@@ -940,19 +950,15 @@ impl App {
                 self.dimensions(s).0.union(r),
                 pointer,
             );
-            self.files.configure(
-                matches!(self.view, View::Map(_)),
-                self.prefs.subfolders,
-                &self.query,
-                &status,
-            );
+            self.files
+                .configure(linked, self.prefs.subfolders, &self.query, &status);
             if let Some(act) = self.files.ui(
                 ui,
                 r,
                 &title,
                 &self.items,
                 &self.library.tags,
-                self.view == View::Search,
+                results,
                 !self.path.is_empty(),
                 self.library.file_colors(),
             ) {

@@ -294,6 +294,7 @@ impl Worker {
         run: impl FnOnce(&mut Library, &AtomicBool, &mpsc::Sender<Update>) + Send + 'static,
     ) -> Self {
         let mut library = lib.clone();
+        library.files_may_have_changed = false;
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
@@ -546,14 +547,14 @@ impl Sheet {
                     self.report = true;
                     self.worker = None;
                     app.library = *lib;
-                    app.reload_files();
+                    app.reload_files(app.library.files_may_have_changed);
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.worker = None;
                     app.library = Library::load(&app.dir, &app.library.root);
-                    app.reload_files();
+                    app.reload_files(true);
                     self.fatal = Some("任务中断，请检查桌面和收纳目录，再重新扫描".to_string());
                     break;
                 }

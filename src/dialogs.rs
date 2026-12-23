@@ -183,7 +183,7 @@ impl App {
             };
             match result {
                 Ok(()) => {
-                    self.reload_files();
+                    self.reload_files(true);
                     self.notify(format!("已创建「{}」", draft.name));
                     return;
                 }
@@ -259,10 +259,10 @@ impl App {
             },
         );
     }
-    pub(super) fn reload_files(&mut self) {
+    pub(super) fn reload_files(&mut self, files_may_have_changed: bool) {
         self.directory = None;
         self.listed = None;
-        self.search.invalidate();
+        self.search.after_operation(files_may_have_changed);
         self.refresh();
     }
     pub(super) fn allowed_path(&self, p: &Path) -> bool {
@@ -281,7 +281,14 @@ impl App {
         }
         Ok(())
     }
-    fn shell_result(&mut self, paths: &[PathBuf], result: Result<(), String>, deleting: bool) {
+    fn shell_result(&mut self, paths: &[PathBuf], outcome: platform::ShellResult, deleting: bool) {
+        let result = outcome.result;
+        if !outcome.files_may_have_changed {
+            if let Err(e) = result {
+                self.notify(e);
+            }
+            return;
+        }
         match self.library.reconcile(paths) {
             Ok(count) => match result {
                 Err(err) => self.notify(err),
@@ -291,7 +298,7 @@ impl App {
             },
             Err(e) => self.notify(format!("更新收纳记录失败 · {e}")),
         }
-        self.reload_files();
+        self.reload_files(true);
     }
     pub fn confirm_recycle(&mut self, ctx: &Context) {
         let Some(RecycleDraft { paths, .. }) = self.recycling.as_ref() else {
@@ -365,7 +372,7 @@ impl App {
             let draft = self.recycling.take().unwrap();
             if let Err(e) = self.check_files(&draft.paths).and_then(|()| draft.verify()) {
                 self.notify(e);
-                self.reload_files();
+                self.reload_files(false);
                 return;
             }
             let result = platform::recycle(self.hwnd, &draft.paths);
@@ -474,6 +481,12 @@ impl App {
                     Err(e) => self.notify(e),
                 }
             }
+            Move(_, dir)
+                if self.folder() == Some(&dir)
+                    && matches!(self.files.directory, files::DirectoryState::Failed(_)) =>
+            {
+                self.notify("无法访问此文件夹，请重试后再拖入");
+            }
             Move(paths, dir) => self.start_transfer(paths, organize::Operation::Move(dir)),
             Recycle(paths) => {
                 if let Err(e) = self.check_files(&paths) {
@@ -495,7 +508,7 @@ impl App {
                 platform::toggle_input(self.hwnd, false);
                 self.pass = false;
                 self.drag_finished = true;
-                if self.prefs.watch {
+                if self.prefs.watch && result.files_may_have_changed {
                     if let Some(desktop) = self.desktop_path() {
                         for name in paths.iter().filter_map(|p| p.file_name()) {
                             let dest = desktop.join(name);
@@ -507,15 +520,16 @@ impl App {
                 }
                 self.shell_result(&paths, result, false);
             }
-            Filter(filter) => {
-                self.filter = filter;
-                self.refresh()
-            }
+            Filter => self.refresh(),
             Refresh => {
-                self.files.invalidate_previews();
-                self.library.refresh();
-                if self.view == View::Search {
-                    self.search.invalidate();
+                if self.folder().is_some() {
+                    self.listed = None;
+                } else {
+                    self.files.invalidate_previews();
+                    self.library.refresh();
+                    if self.view == View::Search {
+                        self.search.invalidate();
+                    }
                 }
                 self.refresh()
             }
