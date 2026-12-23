@@ -23,6 +23,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use transfer::Watch;
 use windows_sys::Win32::Foundation::RECT;
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const PRODUCT: &str = concat!("Tuck In v", env!("CARGO_PKG_VERSION"));
@@ -76,6 +77,28 @@ impl Default for Prefs {
         }
     }
 }
+// Missing display options may use defaults. Only a fresh install may
+// inherit the default Move mode without an explicit choice on disk.
+#[derive(Deserialize)]
+struct SavedPrefs {
+    copy: bool,
+    #[serde(flatten)]
+    rest: Prefs,
+}
+
+impl SavedPrefs {
+    fn resolve(self) -> Prefs {
+        Prefs {
+            copy: self.copy,
+            ..self.rest
+        }
+    }
+
+    fn read<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Prefs, D::Error> {
+        Self::deserialize(input).map(Self::resolve)
+    }
+}
+
 impl Prefs {
     fn write(&self, dir: &Path) -> std::io::Result<()> {
         library::atomic_write(&dir.join("settings.json"), |out| {
@@ -97,8 +120,8 @@ impl Prefs {
                 ))
             }
         };
-        let error = match serde_json::from_slice(&bytes) {
-            Ok(prefs) => return Ok(Some(prefs)),
+        let error = match serde_json::from_slice::<SavedPrefs>(&bytes) {
+            Ok(saved) => return Ok(Some(saved.resolve())),
             Err(e) => e,
         };
         let backup = dir.join(format!(
@@ -106,7 +129,7 @@ impl Prefs {
             chrono::Local::now().format("%Y%m%d-%H%M%S-%f")
         ));
         let message = format!(
-            "设置文件损坏，无法确认原收纳方式。\n\n确定后将备份原文件并恢复默认设置，收纳方式改为「复制」，关闭自动收纳。文件和标签保持原样。取消将退出且保留原设置。\n\n备份位置  {}\n{error}",
+            "设置文件损坏或缺少收纳方式。\n\n确定后将备份原文件并恢复默认设置，收纳方式改为「复制」，关闭自动收纳。文件和标签保持原样。取消将退出且保留原设置。\n\n备份位置  {}\n{error}",
             backup.display()
         );
         if !confirm_reset(&message) {
@@ -159,11 +182,6 @@ struct Editor {
     ext: String,
     color: [u8; 3],
     first: bool,
-}
-#[derive(Default)]
-struct Watch {
-    known: HashMap<PathBuf, (u64, u64, u8)>,
-    ready: bool,
 }
 struct Shot {
     folder: PathBuf,
@@ -220,6 +238,16 @@ struct App {
     shot: Option<Shot>,
     focus_search: bool,
 }
+fn confirm_warning(title: &str, message: &str) -> bool {
+    rfd::MessageDialog::new()
+        .set_title(title)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_description(message)
+        .set_buttons(rfd::MessageButtons::OkCancel)
+        .show()
+        == rfd::MessageDialogResult::Ok
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let check = args
@@ -254,13 +282,7 @@ fn main() -> eframe::Result {
     };
     fs::create_dir_all(&dir).expect("create app data");
     let mut prefs = match Prefs::load(&dir, |message| {
-        rfd::MessageDialog::new()
-            .set_title("Tuck In · 恢复设置")
-            .set_level(rfd::MessageLevel::Warning)
-            .set_description(message)
-            .set_buttons(rfd::MessageButtons::OkCancel)
-            .show()
-            == rfd::MessageDialogResult::Ok
+        confirm_warning("Tuck In · 恢复设置", message)
     }) {
         Ok(Some(prefs)) => prefs,
         Ok(None) => return Ok(()),
@@ -274,6 +296,28 @@ fn main() -> eframe::Result {
         }
     };
     prefs.validate();
+    let root = if sandbox {
+        dir.join("DeskTag收纳箱")
+    } else {
+        dirs::document_dir()
+            .unwrap_or_else(|| dir.clone())
+            .join("DeskTag收纳箱")
+    };
+    let mut library = Library::load(&dir, &root);
+    match library
+        .review_interrupted(|message| confirm_warning("Tuck In · 核对中断的收纳", &message))
+    {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(e) => {
+            rfd::MessageDialog::new()
+                .set_title("Tuck In · 无法保存核对结果")
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(e)
+                .show();
+            return Ok(());
+        }
+    }
     if check.is_some() {
         prefs = Prefs {
             lang: 1,
@@ -323,14 +367,6 @@ fn main() -> eframe::Result {
             let work = platform::monitor(false);
             platform::place(hwnd, work);
             platform::toggle_input(hwnd, true);
-            let root = if sandbox {
-                dir.join("DeskTag收纳箱")
-            } else {
-                dirs::document_dir()
-                    .unwrap_or_else(|| dir.clone())
-                    .join("DeskTag收纳箱")
-            };
-            let library = Library::load(&dir, &root);
             let calendar = calendar::Calendar::load(&dir);
             let mut files = files::Files::default();
             files.set_dir(&dir);
@@ -495,6 +531,7 @@ fn samples(lib: &mut Library) {
             modified: 1797500000 + lib.items.len() as u64,
             size: 190,
             is_dir: false,
+            ..Item::default()
         });
     }
 }
@@ -956,6 +993,28 @@ mod prefs_tests {
             fs::create_dir_all(other.join("settings.json")).unwrap();
             assert!(Prefs::load(&other, unexpected).is_err());
             assert!(other.join("settings.json").is_dir());
+        });
+    }
+
+    #[test]
+    fn missing_copy_requires_consent_even_when_watch_is_enabled() {
+        library::tests::fixture(|dir| {
+            let path = dir.join("settings.json");
+            fs::write(&path, br#"{"copy":false,"watch":true}"#).unwrap();
+            let explicit = Prefs::load(dir, |_| panic!()).unwrap().unwrap();
+            assert!(explicit.watch && !explicit.copy);
+            assert_eq!(explicit.width, Prefs::default().width);
+
+            let incomplete = br#"{"watch":true}"#;
+            fs::write(&path, incomplete).unwrap();
+            assert!(Prefs::load(dir, |_| false).unwrap().is_none());
+            assert_eq!(fs::read(&path).unwrap(), incomplete);
+            let safe = Prefs::load(dir, |_| true).unwrap().unwrap();
+            assert!(safe.copy && !safe.watch);
+            assert_eq!(Prefs::load(dir, |_| panic!()).unwrap().unwrap(), safe);
+            assert!(dir.read_dir().unwrap().flatten().any(|entry| {
+                entry.path() != path && fs::read(entry.path()).unwrap() == incomplete
+            }));
         });
     }
 

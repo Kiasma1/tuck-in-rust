@@ -1,10 +1,18 @@
 //! Desktop intake and portable preferences. Neither the vault nor its origin
 //! records are part of an exported preferences file.
 use super::*;
-use std::{collections::HashSet, io::Write, time::UNIX_EPOCH};
+use organize::{FileIdentity, Outcome};
+use std::{collections::HashSet, io::Write};
 
-const SETTLED: u8 = u8::MAX;
 const MAX_ATTEMPTS: u8 = 4;
+
+#[derive(Default)]
+pub(super) struct Watch {
+    // A settled name stays excluded until it disappears. For active candidates
+    // the identity must remain unchanged over three consecutive polls.
+    known: HashMap<PathBuf, Option<(FileIdentity, u8)>>,
+    ready: bool,
+}
 
 fn key(path: &Path) -> PathBuf {
     PathBuf::from(path.to_string_lossy().replace('/', "\\").to_lowercase())
@@ -12,29 +20,50 @@ fn key(path: &Path) -> PathBuf {
 
 impl Watch {
     fn settle(&mut self, path: &Path) {
-        self.known.insert(key(path), (0, 0, SETTLED));
+        self.known.insert(key(path), None);
     }
 
-    fn observe(&mut self, current: Vec<(PathBuf, u64, u64)>) -> Vec<PathBuf> {
+    pub(super) fn completed(&mut self, path: &Path, result: &Outcome) {
+        match result {
+            Outcome::Moved(dest) => {
+                // The worker verified removal. A same-name arrival before the
+                // next poll is a new candidate even if we never saw a gap.
+                self.known.remove(&key(path));
+                self.settle(dest);
+            }
+            Outcome::Restored(dest) => self.settle(dest),
+            Outcome::Copied(_) | Outcome::Tagged(_) | Outcome::Review(_) => self.settle(path),
+            _ => {}
+        }
+    }
+
+    fn poll(
+        &mut self,
+        paths: Vec<PathBuf>,
+        identify: impl Fn(&Path) -> Option<FileIdentity>,
+    ) -> Vec<(PathBuf, FileIdentity)> {
         let mut fresh = Vec::new();
-        let mut next = HashMap::with_capacity(current.len());
-        for (path, size, changed) in current {
+        let mut next = HashMap::with_capacity(paths.len());
+        for path in paths {
             let name = key(&path);
-            let state = match self.known.get(&name).copied() {
-                _ if !self.ready => SETTLED,
-                Some((_, _, SETTLED)) => SETTLED,
-                // 0 is the first sighting. After two matching polls we can
-                // try a transfer. Only success settles the name; failures
-                // use at most four attempts per unchanged file version.
-                Some((n, t, polls)) if (n, t) == (size, changed) => {
-                    if (1..=MAX_ATTEMPTS).contains(&polls) {
-                        fresh.push(path);
+            let previous = self.known.get(&name);
+            if !self.ready || matches!(previous, Some(None)) {
+                next.insert(name, None);
+                continue;
+            }
+            let Some(identity) = identify(&path).filter(|i| !i.stamp.directory) else {
+                continue;
+            };
+            let polls = match previous {
+                Some(Some((old, polls))) if *old == identity => {
+                    if (1..=MAX_ATTEMPTS).contains(polls) {
+                        fresh.push((path, identity.clone()));
                     }
                     (polls + 1).min(MAX_ATTEMPTS + 1)
                 }
                 _ => 0,
             };
-            next.insert(name, (size, changed, state));
+            next.insert(name, Some((identity, polls)));
         }
         self.known = next;
         self.ready = true;
@@ -45,6 +74,7 @@ impl Watch {
 #[derive(Serialize, Deserialize)]
 struct Portable {
     version: u32,
+    #[serde(deserialize_with = "SavedPrefs::read")]
     prefs: Prefs,
     tags: Vec<Tag>,
     mappings: Vec<PathBuf>,
@@ -60,18 +90,19 @@ impl Portable {
         }
     }
 
-    fn read(path: &Path, local: &Prefs) -> Result<Self, String> {
-        let bytes = fs::read(path).map_err(|e| e.to_string())?;
-        let mut data: Self =
-            serde_json::from_slice(&bytes).map_err(|e| format!("配置格式错误，{e}"))?;
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let data: Self = serde_json::from_slice(bytes).map_err(|e| format!("配置格式错误，{e}"))?;
         if data.version != 1 {
             return Err("不支持此版本的配置文件".into());
         }
         let mut seen = HashSet::new();
         for tag in &data.tags {
             let name = &tag.name;
-            if !library::valid_tag(name) || !seen.insert(name.to_lowercase()) {
-                return Err("配置中的标签名无效或重复".into());
+            if !library::valid_tag(name) {
+                return Err(format!("「{name}」不是有效的标签名，请先重命名"));
+            }
+            if !seen.insert(name.to_lowercase()) {
+                return Err(format!("配置中的标签「{name}」重复，请先重命名"));
             }
         }
         let mut paths = HashSet::new();
@@ -80,6 +111,11 @@ impl Portable {
         }) {
             return Err("映射目录需要使用不重复的绝对路径".into());
         }
+        Ok(data)
+    }
+
+    fn read(path: &Path, local: &Prefs) -> Result<Self, String> {
+        let mut data = Self::decode(&fs::read(path).map_err(|e| e.to_string())?)?;
         // Importing a config cannot opt into automatic filesystem changes,
         // startup registration or a system-wide keyboard shortcut.
         data.prefs.validate();
@@ -91,6 +127,8 @@ impl Portable {
 
     fn create(&self, path: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        // Validate the actual bytes before creating a manual or rollback backup.
+        Self::decode(&bytes)?;
         let mut out =
             fs::File::create_new(path).map_err(|e| format!("请使用新的配置文件名，{e}"))?;
         out.write_all(&bytes)
@@ -109,7 +147,9 @@ fn apply_import(
         "before-import-{}.json",
         chrono::Local::now().format("%Y%m%d-%H%M%S-%f")
     ));
-    Portable::capture(prefs, lib).create(&backup)?;
+    Portable::capture(prefs, lib)
+        .create(&backup)
+        .map_err(|e| format!("原配置备份失败，已取消导入。{e}"))?;
     let mut after = lib.clone();
     after.merge_import_tags(data.tags);
     after.mappings = data.mappings;
@@ -205,28 +245,25 @@ impl App {
                 self.watch = Watch::default();
                 return;
             };
-            let Ok(meta) = entry.metadata() else {
-                self.watch = Watch::default();
-                return;
-            };
-            let changed = meta
-                .modified()
-                .ok()
-                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |m| m.as_nanos() as u64);
-            snapshot.push((entry.path(), meta.len(), changed));
+            snapshot.push(entry.path());
         }
-        let mut ready = self.watch.observe(snapshot);
+        let mut ready = self.watch.poll(snapshot, FileIdentity::read);
         if ready.is_empty() {
             return;
         }
         let allowed: HashSet<_> = self.desktop_selection(&base).into_iter().collect();
-        ready.retain(|p| {
-            allowed.contains(p)
-                && fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !library::is_link(&m))
-        });
+        ready.retain(|(path, _)| allowed.contains(path));
         if !ready.is_empty() {
-            self.collect_paths(ready, None);
+            let (paths, expected) = ready.into_iter().unzip();
+            self.start_transfer(
+                paths,
+                organize::Operation::Collect {
+                    tag: None,
+                    copy: self.prefs.copy,
+                    subfolders: self.prefs.subfolders,
+                    expected: Some(expected),
+                },
+            );
         }
     }
 
@@ -282,6 +319,79 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Watch {
+        fn observe(&mut self, current: Vec<(PathBuf, u64, u64)>) -> Vec<PathBuf> {
+            let paths = current.iter().map(|(p, _, _)| p.clone()).collect();
+            self.poll(paths, |path| {
+                let (_, len, changed) = current.iter().find(|(p, _, _)| p == path)?;
+                Some(FileIdentity {
+                    id: (1, [1; 16]),
+                    stamp: organize::Stamp {
+                        created: None,
+                        modified: Some(std::time::UNIX_EPOCH + Duration::from_secs(*changed)),
+                        len: *len,
+                        directory: false,
+                    },
+                })
+            })
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect()
+        }
+    }
+
+    #[test]
+    fn watcher_restarts_stability_when_only_file_id_changes() {
+        library::tests::fixture(|base| {
+            let path = base.join("report.csv");
+            fs::write(&path, b"data").unwrap();
+            let first = FileIdentity::read(&path).unwrap();
+            fs::rename(&path, base.join("first")).unwrap();
+            fs::write(&path, b"data").unwrap();
+            let mut second = FileIdentity::read(&path).unwrap();
+            assert_ne!(first.id, second.id);
+            // The replacement may have inherited all the original timestamps.
+            second.stamp = first.stamp.clone();
+            let mut watch = Watch::default();
+            watch.poll(vec![], FileIdentity::read);
+            let mut poll =
+                |version: &FileIdentity| watch.poll(vec![path.clone()], |_| Some(version.clone()));
+            for version in [&first, &first, &second, &second] {
+                assert!(poll(version).is_empty());
+            }
+            assert_eq!(poll(&second), [(path, second)]);
+        });
+    }
+
+    #[test]
+    fn verified_moves_release_same_name_but_copy_restore_and_review_stay_settled() {
+        let file = PathBuf::from("report.csv");
+        let dest = PathBuf::from("vault/report.csv");
+        let mut watch = Watch::default();
+        let snapshot = || vec![(file.clone(), 8, 22)];
+        watch.observe(snapshot());
+        watch.completed(&file, &Outcome::Moved(dest.clone()));
+        for _ in 0..2 {
+            assert!(watch.observe(snapshot()).is_empty());
+        }
+        assert_eq!(watch.observe(snapshot()), std::slice::from_ref(&file));
+        for outcome in [
+            Outcome::Copied(dest.clone()),
+            Outcome::Restored(file.clone()),
+            Outcome::Review("请核对".into()),
+        ] {
+            watch.completed(&file, &outcome);
+            for _ in 0..5 {
+                assert!(watch.observe(snapshot()).is_empty());
+            }
+            watch.observe(vec![]);
+            for _ in 0..2 {
+                assert!(watch.observe(snapshot()).is_empty());
+            }
+            assert_eq!(watch.observe(snapshot()), std::slice::from_ref(&file));
+        }
+    }
 
     #[test]
     fn watcher_excludes_existing_and_restored_while_waiting_for_stability() {
@@ -476,10 +586,73 @@ mod tests {
             assert!(!prefs.login && !prefs.watch && !prefs.shortcut);
             assert_eq!(prefs.edge, 2);
             assert_eq!(lib.mappings, export.mappings);
+        });
+    }
+
+    #[test]
+    fn legacy_virtual_tags_survive_export_and_rollback_but_cannot_create_folders() {
+        library::tests::fixture(|base| {
+            let cfg = base.join("cfg");
+            let root = base.join("vault");
+            let mut lib = Library::load(&cfg, &root);
+            let mut prefs = Prefs::default();
+            let incoming = Portable::capture(&prefs, &lib);
+            lib.tags.push(Tag {
+                name: "~$Draft".into(),
+                extensions: vec![".legacy".into()],
+                ..Tag::default()
+            });
+            lib.mappings.push(base.join("mapped"));
+            lib.save().unwrap();
+            let export = base.join("export.json");
+            Portable::capture(&prefs, &lib).create(&export).unwrap();
+            let backup = apply_import(&cfg, &mut lib, &mut prefs, incoming).unwrap();
+            assert!(!lib.tags.iter().any(|t| t.name == "~$Draft"));
+            for path in [&export, &backup] {
+                let decoded = Portable::read(path, &prefs).unwrap();
+                assert_eq!(decoded.mappings, [base.join("mapped")]);
+                let tag = decoded.tags.last().unwrap();
+                assert_eq!(tag.name, "~$Draft");
+                assert_eq!(tag.extensions, [".legacy"]);
+            }
+            let restore = Portable::read(&backup, &prefs).unwrap();
+            apply_import(&cfg, &mut lib, &mut prefs, restore).unwrap();
+            let file = base.join("test.legacy");
+            fs::write(&file, b"keep").unwrap();
+            assert!(lib.collect(&file, None, false, true).is_err());
+            assert!(!root.join("~$Draft").exists());
+            lib.tag_reference(&file, "~$Draft").unwrap();
+            assert_eq!(fs::read(file).unwrap(), b"keep");
+        });
+    }
+
+    #[test]
+    fn invalid_imports_and_unreadable_backups_fail_before_replacing_settings() {
+        library::tests::fixture(|base| {
+            let mut lib = Library::load(base, &base.join("vault"));
+            let mut prefs = Prefs::default();
+            let incoming = Portable::capture(&prefs, &lib);
             let invalid = base.join("invalid.json");
-            export.tags[0].name = "..".into();
-            export.create(&invalid).unwrap();
+            let mut json = serde_json::to_value(&incoming).unwrap();
+            json["prefs"].as_object_mut().unwrap().remove("copy");
+            fs::write(&invalid, serde_json::to_vec(&json).unwrap()).unwrap();
             assert!(Portable::read(&invalid, &prefs).is_err());
+            for name in ["..", "~$Draft/escape", "NUL", "a:b"] {
+                let mut export = Portable::capture(&prefs, &lib);
+                export.tags[0].name = name.into();
+                assert!(export.create(&base.join("out.json")).is_err());
+                assert!(!base.join("out.json").exists());
+                fs::write(&invalid, serde_json::to_vec(&export).unwrap()).unwrap();
+                assert!(Portable::read(&invalid, &prefs).is_err());
+            }
+            lib.tags[0].name = lib.tags[1].name.to_lowercase();
+            lib.save().unwrap();
+            prefs.write(base).unwrap();
+            let before = fs::read(base.join("library.json")).unwrap();
+            let settings = fs::read(base.join("settings.json")).unwrap();
+            assert!(apply_import(base, &mut lib, &mut prefs, incoming).is_err());
+            assert_eq!(fs::read(base.join("library.json")).unwrap(), before);
+            assert_eq!(fs::read(base.join("settings.json")).unwrap(), settings);
         });
     }
 }

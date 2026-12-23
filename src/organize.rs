@@ -19,11 +19,12 @@ enum Task {
 }
 
 #[derive(Clone, Default, Debug)]
-enum Outcome {
+pub(crate) enum Outcome {
     #[default]
     Pending,
     Moved(PathBuf),
     Copied(PathBuf),
+    Tagged(PathBuf),
     Restored(PathBuf),
     Failed(String),
     Review(String),
@@ -44,26 +45,46 @@ impl Outcome {
     }
 }
 
-#[derive(Clone, PartialEq, Debug)]
-pub(super) struct Stamp {
-    created: Option<SystemTime>,
-    modified: Option<SystemTime>,
-    len: u64,
-    directory: bool,
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Stamp {
+    pub(crate) created: Option<SystemTime>,
+    pub(crate) modified: Option<SystemTime>,
+    pub(crate) len: u64,
+    pub(crate) directory: bool,
 }
-fn stamp(p: &Path) -> Option<Stamp> {
-    metadata_stamp(&fs::symlink_metadata(p).ok()?)
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct FileIdentity {
+    pub(crate) id: (u64, [u8; 16]),
+    pub(crate) stamp: Stamp,
 }
-pub(super) fn metadata_stamp(m: &fs::Metadata) -> Option<Stamp> {
-    if library::is_link(m) {
-        return None;
+
+impl FileIdentity {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        // Both the ID and metadata must describe the same object. Never follow a replacement link.
+        let file = fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let m = file.metadata().ok()?;
+        if library::is_link(&m) || (!m.is_file() && !m.is_dir()) {
+            return None;
+        }
+        Some(Self {
+            id: platform::file_id(&file)?,
+            stamp: Stamp {
+                created: m.created().ok(),
+                modified: m.modified().ok(),
+                len: m.len(),
+                directory: m.is_dir(),
+            },
+        })
     }
-    Some(Stamp {
-        created: m.created().ok(),
-        modified: m.modified().ok(),
-        len: m.len(),
-        directory: m.is_dir(),
-    })
 }
 
 #[derive(Clone)]
@@ -71,7 +92,7 @@ struct Row {
     entry: DesktopEntry,
     shared: bool,
     checked: bool,
-    stamp: Option<Stamp>,
+    stamp: Option<FileIdentity>,
     outcome: Outcome,
 }
 impl Row {
@@ -127,6 +148,7 @@ impl Sources {
                     }),
                     is_dir: true,
                     reason: Some(reason),
+                    copy_only: false,
                 }]
             });
             for mut entry in entries {
@@ -135,11 +157,13 @@ impl Sources {
                 {
                     if other.starts_with(path_key(&parent.join(name))) {
                         entry.reason = Some("包含另一处桌面".into());
+                        entry.copy_only = false;
                     }
                 }
-                let signature = stamp(&entry.path);
-                if signature.is_none() && entry.reason.is_none() {
+                let signature = FileIdentity::read(&entry.path);
+                if signature.is_none() && (entry.reason.is_none() || entry.copy_only) {
                     entry.reason = Some("文件已变化或无法访问".into());
+                    entry.copy_only = false;
                 }
                 let checked = !shared && entry.reason.is_none();
                 rows.push(Row {
@@ -169,7 +193,7 @@ impl Batch {
         lib: &mut Library,
         jobs: &[(usize, Row)],
         cancel: &AtomicBool,
-        mut report: impl FnMut(usize, Outcome, Option<Stamp>),
+        mut report: impl FnMut(usize, Outcome, Option<FileIdentity>),
     ) {
         if cancel.load(Ordering::Acquire) {
             return;
@@ -182,7 +206,10 @@ impl Batch {
             self.sources
                 .scan(lib)
                 .into_iter()
-                .map(|r| (r.entry.path.clone(), r))
+                .map(|mut r| {
+                    r.entry.set_copy_mode(self.copy);
+                    (r.entry.path.clone(), r)
+                })
                 .collect()
         } else {
             HashMap::new()
@@ -195,7 +222,7 @@ impl Batch {
             let mut signature = row.stamp.clone();
             let result = match &row.outcome {
                 Outcome::Moved(p) | Outcome::RestoreFailed(p, _) => {
-                    if signature.is_none() || stamp(p) != signature {
+                    if signature.is_none() || FileIdentity::read(p) != signature {
                         Outcome::RestoreFailed(
                             p.clone(),
                             "收纳文件已变化或无法访问，请核对后单独还原".into(),
@@ -214,31 +241,29 @@ impl Batch {
                             && r.shared == row.shared
                             && r.stamp == row.stamp
                             && r.stamp.is_some()
-                            && stamp(src) == row.stamp
+                            && FileIdentity::read(src) == row.stamp
                     });
                     if !valid {
                         Outcome::Failed("项目已变化、被移走或不再可选，请重新扫描".into())
                     } else {
-                        match lib.collect(src, self.tag.as_deref(), self.copy, self.subfolders) {
+                        match lib.collect_checked(
+                            src,
+                            self.tag.as_deref(),
+                            self.copy,
+                            self.subfolders,
+                            row.stamp.as_ref(),
+                        ) {
                             Err(e) => Outcome::Failed(e),
-                            Ok(p) => {
-                                // A cross-volume move may change the creation timestamp.
-                                signature = stamp(&p);
-                                if p == *src || signature.is_none() {
-                                    Outcome::Review(format!("请核实收纳位置 {}", p.display()))
-                                } else if self.copy {
-                                    Outcome::Copied(p)
-                                } else if fs::symlink_metadata(src)
-                                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                                {
+                            Ok(Outcome::Moved(p)) => {
+                                // Across volumes both the ID and creation time may change.
+                                signature = FileIdentity::read(&p);
+                                if signature.is_some() {
                                     Outcome::Moved(p)
                                 } else {
-                                    Outcome::Review(format!(
-                                        "已写入 {}，无法确认桌面原件已移除，请核对两处文件",
-                                        p.display()
-                                    ))
+                                    Outcome::Review(format!("请核实收纳位置 {}", p.display()))
                                 }
                             }
+                            Ok(outcome) => outcome,
                         }
                     }
                 }
@@ -251,7 +276,7 @@ impl Batch {
 
 enum Update {
     Scanned(Vec<Row>),
-    Item(usize, Outcome, Option<Stamp>),
+    Item(usize, Outcome, Option<FileIdentity>),
     Finished(Box<Library>),
 }
 struct Worker {
@@ -308,11 +333,42 @@ struct Stats {
     shared: usize,
     moved: usize,
     copied: usize,
+    tagged: usize,
     restored: usize,
     failed: usize,
+    review: usize,
     kept: usize,
     undo: usize,
     retry: usize,
+}
+impl Stats {
+    fn record(&mut self, outcome: &Outcome) {
+        match outcome {
+            Outcome::Moved(_) => self.moved += 1,
+            Outcome::Copied(_) => self.copied += 1,
+            Outcome::Tagged(_) => self.tagged += 1,
+            Outcome::Restored(_) => self.restored += 1,
+            Outcome::Pending => self.kept += 1,
+            Outcome::Review(_) => self.review += 1,
+            Outcome::Failed(_) | Outcome::RestoreFailed(..) => self.failed += 1,
+        }
+    }
+
+    fn summary(&self) -> String {
+        [
+            ("已移动", self.moved),
+            ("已复制", self.copied),
+            ("已更新标签", self.tagged),
+            ("已还原", self.restored),
+            ("需要核对", self.review),
+            ("失败", self.failed),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(label, n)| format!("{label} {n} 项"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
 }
 pub(super) struct Sheet {
     sources: Sources,
@@ -352,6 +408,15 @@ impl Sheet {
     pub(super) fn review_only(&mut self) {
         self.preview_unchecked = true;
     }
+    fn set_copy_mode(&mut self, copy: bool) {
+        self.copy = copy;
+        for row in &mut self.rows {
+            if row.entry.copy_only {
+                row.entry.set_copy_mode(copy);
+                row.checked = false;
+            }
+        }
+    }
     pub(super) fn busy(&self) -> bool {
         self.worker.is_some()
     }
@@ -373,13 +438,7 @@ impl Sheet {
                 s.selected += 1;
                 s.shared += r.shared as usize;
             }
-            match &r.outcome {
-                Outcome::Moved(_) => s.moved += 1,
-                Outcome::Copied(_) => s.copied += 1,
-                Outcome::Restored(_) => s.restored += 1,
-                Outcome::Pending => s.kept += 1,
-                _ => s.failed += 1,
-            }
+            s.record(&r.outcome);
             s.undo += r.outcome.undo_path().is_some() as usize;
             s.retry += (r.selected() && matches!(r.outcome, Outcome::Failed(_))) as usize;
         }
@@ -465,6 +524,7 @@ impl Sheet {
             match w.rx.try_recv() {
                 Ok(Update::Scanned(rows)) => {
                     self.rows = rows;
+                    self.set_copy_mode(self.copy);
                     if self.preview_unchecked {
                         for r in &mut self.rows {
                             r.checked = false;
@@ -474,10 +534,8 @@ impl Sheet {
                     break;
                 }
                 Ok(Update::Item(i, result, signature)) => {
-                    match &result {
-                        Outcome::Restored(p) => app.watch_restored(p),
-                        Outcome::Copied(_) => app.watch_restored(&self.rows[i].entry.path),
-                        _ => {}
+                    if app.prefs.watch {
+                        app.watch.completed(&self.rows[i].entry.path, &result);
                     }
                     self.rows[i].stamp = signature;
                     self.rows[i].outcome = result;

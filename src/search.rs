@@ -669,6 +669,7 @@ impl Search {
                     is_dir: entry.folder,
                     size: entry.size,
                     modified: entry.modified,
+                    ..Item::default()
                 }
             })
             .filter(|i| i.path.exists())

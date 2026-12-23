@@ -222,6 +222,7 @@ impl Sheet {
                         Outcome::Review(e) => ("请核对".into(), e.clone(), GOLD),
                         Outcome::RestoreFailed(_, e) => ("还原失败".into(), e.clone(), GOLD),
                         Outcome::Moved(to) => ("已移动".into(), short_path(to), GREEN),
+                        Outcome::Tagged(to) => ("已更新标签".into(), short_path(to), GREEN),
                         Outcome::Copied(to) => (
                             "已复制".into(),
                             format!("原件保留 · {}", short_path(to)),
@@ -256,7 +257,10 @@ impl Sheet {
                     };
                     let detail = format!("{}  ·  {}", source_name(row.shared), desc);
                     let tooltip = match status {
-                        Outcome::Moved(dest) | Outcome::Copied(dest) | Outcome::Restored(dest) => {
+                        Outcome::Moved(dest)
+                        | Outcome::Copied(dest)
+                        | Outcome::Tagged(dest)
+                        | Outcome::Restored(dest) => {
                             format!("{}\n{}  ·  {}", path.display(), label, dest.display())
                         }
                         _ => format!("{}\n{} · {}", path.display(), label, detail),
@@ -381,8 +385,8 @@ impl Sheet {
                 p.rect_filled(rect(x, y + 107., width * fraction, 6.), 3, BLUE);
             } else {
                 let kept = s.kept;
-                let count = s.moved + s.copied + s.restored;
-                let action = if s.restored > 0 && s.moved > 0 {
+                let count = s.moved + s.copied + s.tagged + s.restored;
+                let action = if s.tagged > 0 || s.restored > 0 && s.moved > 0 {
                     "已处理"
                 } else if s.restored > 0 {
                     "已还原"
@@ -396,9 +400,13 @@ impl Sheet {
                     (count, action, GREEN),
                     (kept, "已跳过", gray(226)),
                     (
-                        s.failed,
+                        s.failed + s.review,
                         "需处理",
-                        if s.failed > 0 { GOLD } else { gray(213) },
+                        if s.failed + s.review > 0 {
+                            GOLD
+                        } else {
+                            gray(213)
+                        },
                     ),
                 ]
                 .into_iter()
@@ -440,7 +448,7 @@ impl Sheet {
                 "停止后保留已处理的项目，当前项目完成后显示结果。".to_string(),
                 false,
             )
-        } else if self.report && s.failed > 0 {
+        } else if self.report && s.failed + s.review > 0 {
             (
                 "请查看下方原因。悬停可查看完整路径和错误信息。".into(),
                 true,
@@ -503,7 +511,9 @@ impl Sheet {
                 &["移动", "复制"],
                 &mut action,
             );
-            self.copy = action == 1;
+            if self.copy != (action == 1) {
+                self.set_copy_mode(action == 1);
+            }
             let popup = rect(
                 right - (width - 143.).min(195.),
                 y + 167.,

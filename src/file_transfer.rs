@@ -7,6 +7,8 @@ pub(crate) enum Operation {
         tag: Option<String>,
         copy: bool,
         subfolders: bool,
+        // Watch jobs carry the exact versions that passed all three polls.
+        expected: Option<Vec<FileIdentity>>,
     },
     Move(PathBuf),
     Restore,
@@ -29,37 +31,51 @@ impl Operation {
         stop: &AtomicBool,
         mut report: impl FnMut(usize, Outcome),
     ) {
-        // Preserve the original all-sources preflight for folder drops, but
-        // perform even these metadata checks off the rendering thread.
-        if matches!(self, Self::Move(_)) {
-            for (i, path) in paths.iter().enumerate() {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
+        // Manual jobs snapshot the batch on this worker before moving its first
+        // item. Never replace a watcher snapshot with a later version.
+        let mut originals = Vec::with_capacity(paths.len());
+        for (i, path) in paths.iter().enumerate() {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let original = match self {
+                Self::Collect {
+                    expected: Some(versions),
+                    ..
+                } => versions.get(i).cloned(),
+                _ => FileIdentity::read(path),
+            };
+            if matches!(self, Self::Move(_)) {
                 if let Err(e) = lib.check_source(path) {
                     report(i, Outcome::Failed(e));
                     return;
                 }
+                if original.is_none() {
+                    report(i, Outcome::Failed("无法确认文件身份，已取消移动".into()));
+                    return;
+                }
             }
+            originals.push(original);
         }
-        for (i, path) in paths.iter().enumerate() {
+        for (i, (path, original)) in paths.iter().zip(originals).enumerate() {
             if stop.load(Ordering::Acquire) {
                 break;
+            }
+            if original.is_none()
+                || (!matches!(self, Self::Collect { .. }) && original != FileIdentity::read(path))
+            {
+                report(i, Outcome::Failed("项目已变化或无法访问，已跳过".into()));
+                continue;
             }
             let result = match self {
                 Self::Collect {
                     tag,
                     copy,
                     subfolders,
-                } => lib
-                    .collect(path, tag.as_deref(), *copy, *subfolders)
-                    .map(|dest| {
-                        if *copy {
-                            Outcome::Copied(dest)
-                        } else {
-                            Outcome::Moved(dest)
-                        }
-                    }),
+                    ..
+                } => {
+                    lib.collect_checked(path, tag.as_deref(), *copy, *subfolders, original.as_ref())
+                }
                 Self::Move(dir) => lib.move_to(path, dir).map(Outcome::Moved),
                 Self::Restore => lib.restore(path).map(Outcome::Restored),
             };
@@ -74,8 +90,9 @@ pub(crate) struct Transfer {
     action: &'static str,
     collecting: bool,
     started: Instant,
-    succeeded: usize,
+    stats: Stats,
     error: Option<String>,
+    reviews: Vec<String>,
     destination: Option<PathBuf>,
 }
 
@@ -103,8 +120,9 @@ impl Transfer {
             action,
             collecting,
             started: Instant::now(),
-            succeeded: 0,
+            stats: Stats::default(),
             error: None,
+            reviews: Vec::new(),
             destination: None,
         }
     }
@@ -115,9 +133,12 @@ impl Transfer {
 
     fn summary(&self) -> String {
         let w = &self.worker;
-        let mut status = format!("{}成功 {} / {} 项", self.action, self.succeeded, w.total);
+        let mut status = self.stats.summary();
         if w.done < w.total {
-            status.push_str(&format!(" · 已停止，{} 项未处理", w.total - w.done));
+            if !status.is_empty() {
+                status.push_str(" · ");
+            }
+            status.push_str(&format!("已停止，{} 项未处理", w.total - w.done));
         }
         if let Some(error) = &self.error {
             status.push_str(&format!(" · {error}"));
@@ -221,10 +242,12 @@ impl App {
                 Ok(Update::Item(i, outcome, _)) => {
                     job.worker.done += 1;
                     let path = &job.paths[i];
+                    if self.prefs.watch {
+                        self.watch.completed(path, &outcome);
+                    }
+                    job.stats.record(&outcome);
                     match outcome {
                         Outcome::Moved(dest) | Outcome::Copied(dest) | Outcome::Restored(dest) => {
-                            job.succeeded += 1;
-                            self.watch_restored(if job.collecting { path } else { &dest });
                             if !job.collecting {
                                 job.destination = Some(if job.worker.task == Task::Restore {
                                     dest
@@ -233,6 +256,8 @@ impl App {
                                 });
                             }
                         }
+                        Outcome::Tagged(_) => {}
+                        Outcome::Review(e) => job.reviews.push(e),
                         Outcome::Failed(e) => {
                             job.error
                                 .get_or_insert_with(|| format!("{} · {e}", leaf(path)));
@@ -249,6 +274,16 @@ impl App {
                         }
                     }
                     self.reload_files();
+                    // A watcher job can finish with the drawer closed. Let the
+                    // user read both paths before dismissing an uncertain result.
+                    if !job.reviews.is_empty() {
+                        rfd::MessageDialog::new()
+                            .set_parent(self)
+                            .set_title("Tuck In · 请核对收纳结果")
+                            .set_level(rfd::MessageLevel::Warning)
+                            .set_description(job.reviews.join("\n\n"))
+                            .show();
+                    }
                     self.notify(job.summary());
                     return;
                 }
@@ -278,6 +313,7 @@ mod tests {
             tag: None,
             copy,
             subfolders: false,
+            expected: None,
         }
     }
 
@@ -290,6 +326,82 @@ mod tests {
                 Update::Scanned(_) => panic!("unexpected scan"),
             }
         }
+    }
+
+    #[test]
+    fn watched_batch_skips_changes_before_dispatch_and_between_items() {
+        fixture(|base| {
+            let mut lib = Library::load(&base.join("cfg"), &base.join("vault"));
+            let paths = ["first", "same-name", "folder", "edited", "already-changed"]
+                .map(|name| base.join(name));
+            for p in &paths {
+                fs::write(p, "data").unwrap();
+            }
+            let expected = paths
+                .iter()
+                .map(|p| FileIdentity::read(p).unwrap())
+                .collect();
+            fs::write(&paths[4], "edited during dispatch").unwrap();
+            let op = Operation::Collect {
+                copy: false,
+                tag: None,
+                subfolders: false,
+                expected: Some(expected),
+            };
+            let mut seen = 0;
+            op.run(&mut lib, &paths, &AtomicBool::new(false), |i, result| {
+                seen += 1;
+                if i == 0 {
+                    assert!(matches!(result, Outcome::Moved(_)));
+                    fs::rename(&paths[1], base.join("original")).unwrap();
+                    fs::write(&paths[1], "data").unwrap();
+                    fs::rename(&paths[2], base.join("original-2")).unwrap();
+                    fs::create_dir(&paths[2]).unwrap();
+                    fs::write(paths[2].join("child"), "keep").unwrap();
+                    fs::write(&paths[3], "still downloading").unwrap();
+                } else {
+                    assert!(matches!(result, Outcome::Failed(_)), "{i}: {result:?}");
+                }
+            });
+            assert_eq!(seen, paths.len());
+            assert_eq!(lib.items.len(), 1);
+            assert_eq!(fs::read(&paths[1]).unwrap(), b"data");
+            assert_eq!(fs::read(paths[2].join("child")).unwrap(), b"keep");
+            assert_eq!(fs::read(&paths[3]).unwrap(), b"still downloading");
+            assert_eq!(fs::read(&paths[4]).unwrap(), b"edited during dispatch");
+        });
+    }
+
+    #[test]
+    fn worker_distinguishes_retagging_from_physical_transfers() {
+        fixture(|base| {
+            let vault = base.join("vault");
+            fs::create_dir(&vault).unwrap();
+            let lib = Library::load(&base.join("cfg"), &vault);
+            let inside = vault.join("existing.txt");
+            let outside = base.join("new.txt");
+            fs::write(&inside, "original").unwrap();
+            fs::write(&outside, "new").unwrap();
+            let job = Transfer::new(&lib, vec![inside.clone(), outside], collect(false));
+            let (events, after) = finish(&job);
+            assert!(matches!(&events[..],
+                [(0, Outcome::Tagged(p)), (1, Outcome::Moved(_))] if *p == inside));
+            let mut stats = Stats::default();
+            for (_, result) in &events {
+                stats.record(result);
+            }
+            stats.record(&Outcome::Review("check both files".into()));
+            assert_eq!(
+                stats.summary(),
+                "已移动 1 项 · 已更新标签 1 项 · 需要核对 1 项"
+            );
+            assert_eq!(after.items.len(), 2);
+            assert_eq!(fs::read(&inside).unwrap(), b"original");
+            let job = Transfer::new(&after, vec![inside], collect(true));
+            let (events, after) = finish(&job);
+            assert!(matches!(&events[..], [(0, Outcome::Tagged(_))]));
+            assert_eq!(after.items.len(), 2);
+        });
     }
 
     #[test]
@@ -398,8 +510,9 @@ mod tests {
                 action: "移动收纳",
                 collecting: true,
                 started: Instant::now() - Duration::from_secs(1),
-                succeeded: 0,
+                stats: Stats::default(),
                 error: None,
+                reviews: Vec::new(),
                 destination: None,
             };
             let ctx = Context::default();

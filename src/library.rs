@@ -1,4 +1,5 @@
 //! Metadata lives outside the vault. Only explicit transfers touch user files.
+use crate::organize::{FileIdentity, Outcome};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -119,6 +120,8 @@ pub struct Item {
     pub size: u64,
     pub modified: u64,
     pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restore_id: Option<FileId>,
 }
 
 impl Item {
@@ -179,6 +182,16 @@ pub struct DesktopEntry {
     pub is_dir: bool,
     /// Only entries without a reason are eligible for manual selection.
     pub reason: Option<String>,
+    /// This is the only restriction the user can lift by switching to Copy.
+    pub copy_only: bool,
+}
+
+impl DesktopEntry {
+    pub fn set_copy_mode(&mut self, copy: bool) {
+        if self.copy_only {
+            self.reason = (!copy).then(|| "映射目录或其上级目录，仅可复制".into());
+        }
+    }
 }
 
 /// The shared desktop may be redirected. Ask Windows without creating it.
@@ -308,13 +321,30 @@ pub fn scan_desktop(
         .filter(|(p, _, _)| !p.as_os_str().is_empty())
         .map(|(p, contents, label)| (p, resolved_guard(p), contents, label))
         .collect();
-    scan_entries(dir, skip, |path| {
+    let mut entries = scan_entries(dir, skip, |path| {
         let actual = resolved.join(path.file_name()?);
         guards.iter().find_map(|(target, real, contents, label)| {
             (protected_entry(path, target, *contents) || protected_entry(&actual, real, *contents))
                 .then_some(*label)
         })
-    })
+    })?;
+    // Resolve each mapping once. A mapping never overrides a stronger exclusion.
+    for mapping in &lib.mappings {
+        let real = resolved_guard(mapping);
+        for entry in &mut entries {
+            if entry.is_dir && entry.reason.is_none() {
+                let Some(name) = entry.path.file_name() else {
+                    continue;
+                };
+                if same_or_child(mapping, &entry.path) || same_or_child(&real, &resolved.join(name))
+                {
+                    entry.copy_only = true;
+                    entry.set_copy_mode(false);
+                }
+            }
+        }
+    }
+    Ok(entries)
 }
 
 fn scan_entries(
@@ -359,6 +389,7 @@ fn desktop_entry(
         path,
         is_dir,
         reason,
+        copy_only: false,
     })
 }
 
@@ -527,7 +558,7 @@ fn same_or_child(path: &Path, parent: &Path) -> bool {
     }
 }
 
-pub(crate) fn validate_folder_name(name: &str) -> Result<(), &'static str> {
+fn validate_component(name: &str) -> Result<(), &'static str> {
     if name.is_empty() {
         return Err("请输入文件夹名称");
     }
@@ -560,6 +591,11 @@ pub(crate) fn validate_folder_name(name: &str) -> Result<(), &'static str> {
     }) {
         return Err("此名称由 Windows 保留");
     }
+    Ok(())
+}
+
+pub(crate) fn validate_folder_name(name: &str) -> Result<(), &'static str> {
+    validate_component(name)?;
     if ignored(&name.to_ascii_lowercase()) {
         return Err("此名称由 Tuck In 保留");
     }
@@ -567,13 +603,54 @@ pub(crate) fn validate_folder_name(name: &str) -> Result<(), &'static str> {
 }
 
 pub(crate) fn valid_tag(name: &str) -> bool {
-    validate_folder_name(name).is_ok()
+    // Old virtual labels may use app-reserved names such as ~$Draft.
+    // New tags and all on-disk directories still use validate_folder_name.
+    validate_component(name).is_ok()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct Vault {
     items: Vec<Item>,
     origins: HashMap<PathBuf, PathBuf>,
+}
+
+type FileId = (u64, [u8; 16]);
+
+// The index still describes the original files while this record is present.
+// Normal collection is serialized, so there can be only one pending item.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingCollection {
+    src: PathBuf,
+    dest: PathBuf,
+    tag: String,
+    copy: bool,
+    id: FileId,
+    directory: bool,
+    size: u64,
+}
+
+impl PendingCollection {
+    fn destination_id(&self) -> Option<FileId> {
+        let file = FileIdentity::read(&self.dest)?;
+        if self.directory != file.stamp.directory
+            || (!self.directory && self.size != file.stamp.len)
+        {
+            return None;
+        }
+        Some(file.id)
+    }
+
+    fn review(&self, reason: &str) -> Outcome {
+        Outcome::Review(format!(
+            "{reason}。请核对 {} 和 {}",
+            self.src.display(),
+            self.dest.display()
+        ))
+    }
+}
+
+fn absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -587,6 +664,8 @@ pub struct Library {
     file_colors: HashMap<PathBuf, FileColor>,
     #[serde(default)]
     vaults: HashMap<PathBuf, Vault>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<PendingCollection>,
     #[serde(skip)]
     config: PathBuf,
     #[serde(skip)]
@@ -624,6 +703,7 @@ impl Library {
         match fs::read(&config).and_then(|v| Ok(serde_json::from_slice::<Self>(&v)?)) {
             Ok(mut library) => {
                 library.config = config;
+                library.recover_collection();
                 library.refresh();
                 return library;
             }
@@ -651,6 +731,7 @@ impl Library {
             origins: HashMap::new(),
             file_colors: HashMap::new(),
             vaults: HashMap::new(),
+            pending: None,
         }
     }
 
@@ -833,6 +914,8 @@ impl Library {
         Err(io::Error::other("同名文件过多"))
     }
 
+    // Keep fixture setup terse while production callers handle every outcome.
+    #[cfg(test)]
     pub fn collect(
         &mut self,
         src: &Path,
@@ -840,10 +923,29 @@ impl Library {
         copy: bool,
         subfolders: bool,
     ) -> Result<PathBuf, String> {
+        match self.collect_checked(src, tag, copy, subfolders, None)? {
+            Outcome::Moved(p) | Outcome::Copied(p) | Outcome::Tagged(p) => Ok(p),
+            Outcome::Review(message) => Err(message),
+            other => panic!("unexpected collection outcome {other:?}"),
+        }
+    }
+
+    pub(crate) fn collect_checked(
+        &mut self,
+        src: &Path,
+        tag: Option<&str>,
+        copy: bool,
+        subfolders: bool,
+        expected: Option<&FileIdentity>,
+    ) -> Result<Outcome, String> {
         if let Some(e) = self.load_error() {
             return Err(e.into());
         }
         let src = std::path::absolute(src).map_err(|e| e.to_string())?;
+        let original = FileIdentity::read(&src).ok_or("无法确认收纳项目的身份")?;
+        if expected.is_some_and(|expected| *expected != original) {
+            return Err("项目已变化，请重新选择".into());
+        }
         let meta = ordinary(&src).map_err(|e| e.to_string())?;
         let explicit = tag.filter(|s| !s.is_empty());
         let tag = explicit.map_or_else(|| self.classify(&src, meta.is_dir()), str::to_owned);
@@ -858,10 +960,7 @@ impl Library {
         let source = fs::canonicalize(&src).map_err(|e| e.to_string())?;
         let config = self.data_root();
         // A previous scan or a direct drop may predate a vault switch.
-        if self.vaults.keys().any(|root| {
-            protected_entry(&src, root, true)
-                || protected_entry(&source, &resolved_guard(root), true)
-        }) {
+        if self.touches_inactive_vault(&src, &source, true) {
             return Err("不能收纳其他收纳目录、其内容或上级目录".into());
         }
         if same_or_child(&self.root, &src)
@@ -877,102 +976,209 @@ impl Library {
             return Err("不能收纳到配置目录或文件夹自身".into());
         }
         let existing = same_or_child(&source, &root);
-        let prior = self.items.iter().position(|i| i.path == src);
-        // Tagging an external file creates a reference, not a completed transfer.
-        if let Some(index) = prior.filter(|_| existing) {
+        if existing {
             self.edit(|lib| {
                 if add_pending {
                     lib.tags.push(Tag::new_pending());
                 }
-                lib.items[index].tag = tag;
-            })?;
-            return Ok(src);
-        }
-        let mut dest = src.clone();
-        if !existing {
-            let mut dir = self.root.clone();
-            if subfolders && !tag.is_empty() {
-                // Existing libraries can contain labels from before validation
-                // was shared. Never use one as a folder unless it passes now.
-                validate_folder_name(&tag).map_err(|e| format!("请先重命名标签「{tag}」。{e}"))?;
-                dir.push(&tag);
-                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                ordinary(&dir).map_err(|e| e.to_string())?;
-                if resolved_guard(&dir) == config {
-                    return Err("不能将项目放入应用配置目录".into());
+                if let Some(item) = lib.items.iter_mut().find(|item| item.path == src) {
+                    item.tag = tag;
+                } else {
+                    let mut item = Item {
+                        path: src.clone(),
+                        tag,
+                        ..Item::default()
+                    };
+                    item.update(&meta);
+                    lib.items.insert(0, item);
                 }
+            })?;
+            return Ok(Outcome::Tagged(src));
+        }
+        if !copy && self.protects_mapping(&src, &source) {
+            return Err("不能移动映射目录或其上级目录，请改用复制".into());
+        }
+        let mut dir = self.root.clone();
+        if subfolders {
+            validate_folder_name(&tag).map_err(|e| format!("请先重命名标签「{tag}」。{e}"))?;
+            dir.push(&tag);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            ordinary(&dir).map_err(|e| e.to_string())?;
+            if resolved_guard(&dir) == config {
+                return Err("不能将项目放入应用配置目录".into());
             }
-            dest = self
-                .unique(&dir, &src, meta.is_dir())
-                .map_err(|e| e.to_string())?;
         }
-        let mut item = Item {
-            path: dest.clone(),
+        let dest = self
+            .unique(&dir, &src, meta.is_dir())
+            .map_err(|e| e.to_string())?;
+        self.pending = Some(PendingCollection {
+            src,
+            dest,
             tag,
-            ..Item::default()
+            copy,
+            id: original.id,
+            directory: original.stamp.directory,
+            size: original.stamp.len,
+        });
+        if let Err(e) = self.save() {
+            self.pending = None;
+            return Err(e);
+        }
+        // Check again after the index flush, immediately before the actual transfer.
+        let plan = self.pending.take().unwrap();
+        let result = if FileIdentity::read(&plan.src).as_ref() != Some(&original) {
+            Err("项目已变化或无法访问，请重新选择".into())
+        } else {
+            match transfer(&plan.src, &plan.dest, copy) {
+                Ok(()) => Ok(self.finish_collection(&plan)),
+                Err(e) if !absent(&plan.dest) => Ok(plan.review(&e.to_string())),
+                Err(e) => Err(format!("{e} · 收纳位置 {}", plan.dest.display())),
+            }
         };
-        item.update(&meta);
-        let reference = prior.map(|n| (n, self.items.remove(n), self.origins.remove(&src)));
-        let moving = !copy && !existing;
-        let prior_colors = (!existing
-            && (self.has_file_colors(&dest) || moving && self.has_file_colors(&src)))
-        .then(|| self.file_colors.clone());
-        if prior_colors.is_some() {
-            self.relocate_file_colors(moving.then_some(src.as_path()), &dest);
+        if let Err(e) = self.save() {
+            // The last durable snapshot still has the pending record. Never
+            // overwrite it with the next item or retry an unconfirmed move.
+            let message = format!("无法确认收纳结果，请重启核对。{e}");
+            let review = plan.review(&message);
+            self.error = Some(message);
+            return Ok(review);
         }
-        if moving && meta.is_dir() {
-            self.relocate(&src, Some(&dest));
+        result
+    }
+
+    fn finish_collection(&mut self, plan: &PendingCollection) -> Outcome {
+        let Some(id) = plan.destination_id() else {
+            return plan.review("无法确认目标文件");
+        };
+        if !plan.copy {
+            if !absent(&plan.src) {
+                return plan.review("无法确认原件已移除");
+            }
+            if plan.id.0 == id.0 && plan.id != id {
+                return plan.review("目标文件身份已变化");
+            }
         }
-        if add_pending {
+        self.record_collection(plan, id);
+        if plan.copy {
+            Outcome::Copied(plan.dest.clone())
+        } else {
+            Outcome::Moved(plan.dest.clone())
+        }
+    }
+
+    fn record_collection(&mut self, plan: &PendingCollection, id: FileId) {
+        let PendingCollection {
+            src,
+            dest,
+            tag,
+            copy,
+            directory,
+            ..
+        } = plan;
+        self.items.retain(|i| i.path != *src);
+        self.origins.remove(src);
+        self.relocate_file_colors((!*copy).then_some(src), dest);
+        let mut item = Item::from_path(dest);
+        item.tag.clone_from(tag);
+        if !copy {
+            if *directory {
+                self.relocate(src, Some(dest));
+            }
+            item.restore_id = Some(id);
+            self.origins.insert(dest.clone(), src.clone());
+        }
+        if tag == "待处理" && !self.tags.iter().any(|t| t.name == *tag) {
             self.tags.push(Tag::new_pending());
         }
         self.items.insert(0, item);
-        if moving {
-            self.origins.insert(dest.clone(), src.clone());
-        }
-        // A failed transfer must put back any pre-existing tag and all child paths.
-        let rollback = |lib: &mut Self| {
-            if add_pending {
-                lib.tags.pop();
-            }
-            lib.items.remove(0);
-            lib.origins.remove(&dest);
-            if moving && meta.is_dir() {
-                lib.relocate(&dest, Some(&src));
-            }
-            if let Some(colors) = prior_colors {
-                lib.file_colors = colors;
-            }
-            if let Some((index, old, origin)) = reference {
-                lib.items.insert(index, old);
-                if let Some(p) = origin {
-                    lib.origins.insert(src.clone(), p);
-                }
-            }
+    }
+
+    // Recovery only updates metadata. Never move, retry or delete a file
+    // based on a record found on disk. A partial copy needs a human check.
+    fn recover_collection(&mut self) {
+        let Some(plan) = self.pending.take() else {
+            return;
         };
-        // Persist the original path before moving anything.
+        if !plan.copy && absent(&plan.src) && plan.destination_id() == Some(plan.id) {
+            self.record_collection(&plan, plan.id);
+        } else if !absent(&plan.dest)
+            || FileIdentity::read(&plan.src).is_none_or(|source| source.id != plan.id)
+        {
+            self.pending = Some(plan);
+            self.error = Some("上次收纳中断，请重启核对原件和目标位置".into());
+            return;
+        }
         if let Err(e) = self.save() {
-            rollback(self);
-            return Err(e);
+            self.error = Some(format!("无法保存恢复结果，请重启重试。{e}"));
         }
-        if !existing {
-            if let Err(e) = transfer(&src, &dest, copy) {
-                rollback(self);
-                self.save()?;
-                return Err(format!("{e} · 收纳位置 {}", dest.display()));
-            }
+    }
+
+    pub(crate) fn review_interrupted(
+        &mut self,
+        confirm: impl FnOnce(String) -> bool,
+    ) -> Result<bool, String> {
+        let Some(plan) = &self.pending else {
+            return Ok(true);
+        };
+        if !confirm(format!(
+            "上次收纳中断，无法确认文件是否完整。请先核对两处内容。\n\n原位置：{}\n目标位置：{}\n\n确定：保留现有文件和收纳前的索引，结束本次记录。\n取消：退出程序，下次启动时重新检查。",
+            plan.src.display(), plan.dest.display()
+        )) {
+            return Ok(false);
         }
-        Ok(dest)
+        self.pending = None;
+        self.error = None;
+        self.save()?;
+        Ok(true)
+    }
+
+    // Pre-1.6.13 entries store only the original path. Bind them to the
+    // current object only after the user has checked both paths.
+    pub(crate) fn confirm_legacy_restore(
+        &mut self,
+        path: &Path,
+        confirm: impl FnOnce(String) -> bool,
+    ) -> Result<bool, String> {
+        let Some(origin) = self.origins.get(path) else {
+            return Ok(true);
+        };
+        let item = self
+            .items
+            .iter_mut()
+            .find(|item| item.path == path)
+            .ok_or("找不到收纳记录")?;
+        if item.restore_id.is_some() {
+            return Ok(true);
+        }
+        let identity = FileIdentity::read(path).ok_or("无法核对旧版文件，请检查文件是否可用")?;
+        if !confirm(format!("旧版记录没有保存文件身份。请确认当前项目就是原先收纳的项目。\n\n当前：{}\n原位置：{}\n\n继续还原？", path.display(), origin.display())) {
+            return Ok(false);
+        }
+        item.restore_id = Some(identity.id);
+        Ok(true)
     }
 
     pub fn restore(&mut self, path: &Path) -> Result<PathBuf, String> {
         let origin = self.origins.get(path).ok_or("仅移动收纳的文件可以还原")?;
+        self.check_source(path)?;
+        let expected = self
+            .items
+            .iter()
+            .find(|i| i.path == path)
+            .and_then(|i| i.restore_id)
+            .ok_or("缺少文件身份，请先核对旧版收纳记录")?;
         let parent = origin.parent().ok_or("原位置无效")?;
-        let directory = ordinary(path).map_err(|e| e.to_string())?.is_dir();
-        if !origin.is_absolute()
-            || same_or_child(parent, path)
-            || resolved_guard(parent) == self.data_root()
-        {
+        let verify = || {
+            FileIdentity::read(path)
+                .filter(|file| file.id == expected)
+                .ok_or("文件身份已变化或无法确认，已取消还原。请检查同名文件")
+        };
+        let directory = verify()?.stamp.directory;
+        let actual = resolved_guard(parent);
+        if self.touches_inactive_vault(parent, &actual, false) {
+            return Err("原位置已属于其他收纳箱，已取消还原".into());
+        }
+        if !origin.is_absolute() || same_or_child(parent, path) || actual == self.data_root() {
             return Err("原位置无效".into());
         }
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -980,8 +1186,9 @@ impl Library {
             .unique(parent, origin, directory)
             .map_err(|e| e.to_string())?;
         self.save()?;
+        verify()?;
         transfer(path, &dest, false).map_err(|e| format!("还原失败，{e}"))?;
-        if !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        if !absent(path) {
             return Err(format!(
                 "已写入 {}，但无法确认收纳箱中的原件已移除，请检查两处文件",
                 dest.display()
@@ -1106,6 +1313,22 @@ impl Library {
         })
     }
 
+    fn protects_mapping(&self, path: &Path, resolved: &Path) -> bool {
+        self.mappings.iter().any(|mapping| {
+            same_or_child(mapping, path) || same_or_child(&resolved_guard(mapping), resolved)
+        })
+    }
+
+    // Moving a parent would relocate a vault. Dropping beside a vault is safe.
+    fn touches_inactive_vault(&self, path: &Path, resolved: &Path, include_parents: bool) -> bool {
+        let touches = |p: &Path, root: &Path| {
+            same_or_child(p, root) || include_parents && same_or_child(root, p)
+        };
+        self.vaults
+            .keys()
+            .any(|root| touches(path, root) || touches(resolved, &resolved_guard(root)))
+    }
+
     pub fn check_source(&self, path: &Path) -> Result<(), String> {
         if let Some(msg) = self.load_error() {
             return Err(msg.into());
@@ -1123,13 +1346,12 @@ impl Library {
             || same_or_child(&config, &src)
             || same_or_child(&src, &config) && !in_test_vault
             || std::env::current_exe().is_ok_and(|exe| same_or_child(&resolved_guard(&exe), &src))
-            || self
-                .mappings
-                .iter()
-                .chain(self.vaults.keys())
-                .any(|p| same_or_child(&resolved_guard(p), &src))
+            || self.protects_mapping(path, &src)
+            || self.touches_inactive_vault(path, &src, true)
         {
-            return Err("不能操作收纳箱、映射根目录、程序或配置文件".into());
+            return Err(
+                "不能操作收纳箱根目录、其他收纳箱的内容、映射根目录、程序或配置文件".into(),
+            );
         }
         Ok(())
     }
@@ -1141,6 +1363,9 @@ impl Library {
         if !dir.is_absolute() || !ordinary(dir).is_ok_and(|m| m.is_dir()) || dir.to_str().is_none()
         {
             return Err("目标目录不可用".into());
+        }
+        if self.touches_inactive_vault(dir, &dest, false) {
+            return Err("请先切换到目标收纳箱，再移入文件".into());
         }
         if dest == self.data_root() {
             return Err("不能将项目放入应用配置目录".into());
@@ -1335,6 +1560,70 @@ pub(crate) mod tests {
         assert_eq!(actual.parent(), Some(root.as_path()));
         assert_eq!(actual, dir);
         fs::remove_dir_all(actual).unwrap();
+    }
+
+    #[test]
+    fn inactive_vault_contents_are_protected_until_the_owner_is_active_again() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let a = base.join("vault-A");
+            let b = base.join("vault-B");
+            let mut lib = Library::load(&cfg, &a);
+            let original = base.join("report.txt");
+            fs::write(&original, b"keep").unwrap();
+            let stored = lib.collect(&original, None, false, true).unwrap();
+            lib.change_root(&b).unwrap();
+            let mut lib = Library::load(&cfg, &b);
+            for path in [&a, stored.parent().unwrap(), &stored] {
+                // Recycle and external drag use this same guard before calling the shell.
+                assert!(lib.check_source(path).is_err());
+                assert!(lib.move_to(path, &b).is_err());
+            }
+            let outside = b.join("new.txt");
+            fs::write(&outside, b"new").unwrap();
+            assert!(lib.move_to(&outside, &a).is_err());
+            assert!(lib.move_to(&outside, stored.parent().unwrap()).is_err());
+            let sibling = lib.move_to(&outside, base).unwrap();
+            assert_eq!(sibling, base.join("new.txt"));
+            assert_eq!(fs::read(sibling).unwrap(), b"new");
+            assert_eq!(fs::read(&stored).unwrap(), b"keep");
+            assert!(lib.items.is_empty());
+            lib.change_root(&a).unwrap();
+            lib.check_source(&stored).unwrap();
+            assert_eq!(lib.restore(&stored).unwrap(), original);
+            assert_eq!(fs::read(original).unwrap(), b"keep");
+        });
+    }
+
+    #[test]
+    fn mapped_roots_and_parents_are_copy_only_but_children_still_move() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let mut lib = Library::load(&cfg, &base.join("vault"));
+            let desktop = base.join("desktop");
+            let parent = desktop.join("work");
+            let mapped = parent.join("重要");
+            fs::create_dir_all(&mapped).unwrap();
+            let child = mapped.join("report.txt");
+            fs::write(&child, b"keep").unwrap();
+            lib.mappings.push(mapped.clone());
+            for (dir, path) in [(&desktop, &parent), (&parent, &mapped)] {
+                let rows = scan_desktop(dir, false, &lib, &cfg, None).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert!(rows[0].copy_only);
+                assert!(rows[0].reason.as_deref().unwrap().contains("映射"));
+                assert!(lib.check_source(path).is_err());
+                assert!(lib.collect(path, None, false, false).is_err());
+                assert!(lib.items.is_empty());
+            }
+            let copy = lib.collect(&parent, None, true, false).unwrap();
+            assert_eq!(fs::read(copy.join("重要/report.txt")).unwrap(), b"keep");
+            assert_eq!(fs::read(&child).unwrap(), b"keep");
+            lib.check_source(&child).unwrap();
+            let stored = lib.collect(&child, None, false, false).unwrap();
+            assert_eq!(lib.restore(&stored).unwrap(), child);
+            assert_eq!(Library::load(&cfg, &lib.root).mappings, [mapped]);
+        });
     }
 
     #[test]
@@ -1794,6 +2083,8 @@ pub(crate) mod tests {
             let folder = lib.collect(&src, None, true, true).unwrap();
             assert_eq!(fs::read(folder.join("test.jpg")).unwrap(), b"content");
             assert_eq!(lib.items[0].tag, "归档备份");
+            assert!(lib.collect(&src, None, false, true).is_err());
+            lib.mappings.clear();
             let moved = lib.collect(&src, None, false, true).unwrap();
             assert!(!src.exists());
             assert_eq!(lib.restore(&moved).unwrap(), src);
@@ -2231,6 +2522,231 @@ pub(crate) mod tests {
                 );
             }
         })
+    }
+
+    fn staged(base: &Path, copy: bool) -> (Library, PendingCollection) {
+        let mut lib = Library::load(&base.join("cfg"), &base.join("vault"));
+        fs::create_dir(&lib.root).unwrap();
+        let src = base.join("report.csv");
+        fs::write(&src, b"original").unwrap();
+        lib.tag_reference(&src, "应用").unwrap();
+        lib.set_file_colors(std::slice::from_ref(&src), Some(FileColor::Red))
+            .unwrap();
+        let plan = PendingCollection {
+            id: FileIdentity::read(&src).unwrap().id,
+            src,
+            dest: lib.root.join("report.csv"),
+            directory: false,
+            size: 8,
+            tag: "文档资料".into(),
+            copy,
+        };
+        lib.pending = Some(plan.clone());
+        lib.save().unwrap();
+        (lib, plan)
+    }
+
+    #[test]
+    fn interrupted_before_transfer_keeps_the_original_index() {
+        for copy in [false, true] {
+            fixture(|base| {
+                let (lib, plan) = staged(base, copy);
+                let cfg = base.join("cfg");
+                for _ in 0..2 {
+                    let saved = Library::load(&cfg, &lib.root);
+                    assert!(saved.pending.is_none() && saved.load_error().is_none());
+                    assert_eq!(saved.items.len(), 1);
+                    assert_eq!(saved.items[0].path, plan.src);
+                    assert_eq!(saved.items[0].tag, "应用");
+                    assert_eq!(saved.file_colors[&plan.src], FileColor::Red);
+                    assert!(saved.origins.is_empty() && !plan.dest.exists());
+                    assert_eq!(fs::read(&plan.src).unwrap(), b"original");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn interrupted_move_recovers_once_and_preserves_color_and_restore() {
+        fixture(|base| {
+            let (lib, plan) = staged(base, false);
+            fs::rename(&plan.src, &plan.dest).unwrap();
+            let cfg = base.join("cfg");
+            for _ in 0..2 {
+                let saved = Library::load(&cfg, &lib.root);
+                assert!(saved.pending.is_none() && saved.load_error().is_none());
+                assert_eq!(saved.items.len(), 1);
+                assert_eq!(saved.items[0].path, plan.dest);
+                assert_eq!(saved.items[0].tag, plan.tag);
+                assert_eq!(saved.origins[&plan.dest], plan.src);
+                assert_eq!(saved.file_colors[&plan.dest], FileColor::Red);
+                assert_eq!(saved.items[0].restore_id, Some(plan.id));
+            }
+            let mut saved = Library::load(&cfg, &lib.root);
+            assert_eq!(saved.restore(&plan.dest).unwrap(), plan.src);
+            assert_eq!(fs::read(&plan.src).unwrap(), b"original");
+        });
+    }
+
+    #[test]
+    fn interrupted_copy_or_uncertain_move_requires_review_without_touching_files() {
+        for case in 0..5 {
+            fixture(|base| {
+                let (lib, plan) = staged(base, case < 2);
+                let cfg = base.join("cfg");
+                match case {
+                    0 => fs::write(&plan.dest, b"part").unwrap(),
+                    1 | 2 => {
+                        fs::copy(&plan.src, &plan.dest).unwrap();
+                    }
+                    3 | 4 => {
+                        fs::rename(&plan.src, base.join("elsewhere")).unwrap();
+                        if case == 3 {
+                            fs::write(&plan.dest, b"replaced").unwrap();
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                let before = fs::read(&lib.config).unwrap();
+                let contents = || (fs::read(&plan.src).ok(), fs::read(&plan.dest).ok());
+                let files = contents();
+                let mut saved = Library::load(&cfg, &lib.root);
+                assert!(saved.load_error().is_some() && saved.save().is_err());
+                assert!(!saved
+                    .review_interrupted(|message| {
+                        assert!(message.contains("report.csv") && message.contains("vault"));
+                        false
+                    })
+                    .unwrap());
+                assert_eq!(before, fs::read(&lib.config).unwrap());
+                let mut saved = Library::load(&cfg, &lib.root);
+                assert!(saved.review_interrupted(|_| true).unwrap());
+                let saved = Library::load(&cfg, &lib.root);
+                assert!(saved.pending.is_none() && saved.load_error().is_none());
+                assert_eq!(saved.items.len(), 1);
+                assert_eq!(saved.items[0].path, plan.src);
+                assert!(saved.origins.is_empty());
+                assert_eq!(files, contents());
+            });
+        }
+    }
+
+    #[test]
+    fn partial_directory_copy_never_becomes_a_completed_collection() {
+        fixture(|base| {
+            let (mut lib, mut plan) = staged(base, true);
+            plan.src = base.join("folder");
+            plan.dest = lib.root.join("folder");
+            fs::create_dir(&plan.src).unwrap();
+            for leaf in ["a", "b"] {
+                fs::write(plan.src.join(leaf), leaf).unwrap();
+            }
+            plan.directory = true;
+            plan.id = FileIdentity::read(&plan.src).unwrap().id;
+            lib.pending = Some(plan.clone());
+            lib.save().unwrap();
+            fs::create_dir(&plan.dest).unwrap();
+            fs::copy(plan.src.join("a"), plan.dest.join("a")).unwrap();
+            let mut saved = Library::load(&base.join("cfg"), &lib.root);
+            assert!(saved.pending.is_some() && saved.load_error().is_some());
+            saved.review_interrupted(|_| true).unwrap();
+            assert!(saved.items.iter().all(|item| item.path != plan.dest));
+            assert_eq!(fs::read(plan.dest.join("a")).unwrap(), b"a");
+            assert!(!plan.dest.join("b").exists() && plan.src.join("b").exists());
+        });
+    }
+
+    #[test]
+    fn move_with_original_left_behind_is_review_only() {
+        fixture(|base| {
+            let (mut lib, plan) = staged(base, false);
+            fs::copy(&plan.src, &plan.dest).unwrap();
+            let Outcome::Review(text) = lib.finish_collection(&plan) else {
+                panic!("false move result")
+            };
+            assert!(
+                text.contains(&plan.src.to_string_lossy()[..])
+                    && text.contains(&plan.dest.to_string_lossy()[..])
+            );
+            assert_eq!(lib.items[0].path, plan.src);
+            assert!(lib.origins.is_empty() && plan.src.exists() && plan.dest.exists());
+        });
+    }
+
+    #[test]
+    fn restore_refuses_replacement_after_switch_back_and_accepts_edits_in_place() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let mut lib = Library::load(&cfg, &vault);
+            let src = base.join("file.txt");
+            fs::write(&src, "version1").unwrap();
+            let dest = lib.collect(&src, None, false, false).unwrap();
+            lib.change_root(&base.join("other")).unwrap();
+            let hold = vault.join("kept.txt");
+            fs::rename(&dest, &hold).unwrap();
+            fs::write(&dest, "version2").unwrap();
+            let mut lib = Library::load(&cfg, &vault);
+            lib.change_root(&vault).unwrap();
+            assert!(lib.restore(&dest).is_err());
+            assert!(!src.exists());
+            assert_eq!(fs::read(&dest).unwrap(), b"version2");
+            fs::rename(&dest, vault.join("new.txt")).unwrap();
+            fs::rename(&hold, &dest).unwrap();
+            fs::write(&dest, "edited").unwrap();
+            assert_eq!(lib.restore(&dest).unwrap(), src);
+            assert_eq!(fs::read(&src).unwrap(), b"edited");
+        });
+    }
+
+    #[test]
+    fn restore_skips_a_parent_that_became_an_inactive_vault() {
+        fixture(|base| {
+            let vault = base.join("vault");
+            let mut lib = Library::load(&base.join("cfg"), &vault);
+            let other = base.join("other");
+            fs::create_dir(&other).unwrap();
+            let src = other.join("file.txt");
+            fs::write(&src, "keep").unwrap();
+            let dest = lib.collect(&src, None, false, false).unwrap();
+            lib.change_root(&other).unwrap();
+            lib.change_root(&vault).unwrap();
+            assert!(lib.restore(&dest).unwrap_err().contains("其他收纳箱"));
+            assert!(!src.exists());
+            assert_eq!(fs::read(&dest).unwrap(), b"keep");
+            assert_eq!(lib.origins[&dest], src);
+        });
+    }
+
+    #[test]
+    fn old_restore_requires_consent_and_rechecks_after_confirmation() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let mut lib = Library::load(&cfg, &vault);
+            let src = base.join("old.txt");
+            fs::write(&src, "legacy").unwrap();
+            let dest = lib.collect(&src, None, false, false).unwrap();
+            lib.items[0].restore_id = None;
+            lib.save().unwrap();
+            let mut lib = Library::load(&cfg, &vault);
+            assert!(!lib.confirm_legacy_restore(&dest, |_| false).unwrap());
+            assert!(lib.restore(&dest).is_err() && !src.exists());
+            assert!(lib
+                .confirm_legacy_restore(&dest, |message| {
+                    assert!(message.contains("old.txt") && message.contains("vault"));
+                    fs::rename(&dest, vault.join("original")).unwrap();
+                    fs::write(&dest, "new").unwrap();
+                    true
+                })
+                .unwrap());
+            assert!(lib.restore(&dest).is_err());
+            assert!(!src.exists() && dest.exists());
+            fs::rename(&dest, vault.join("replacement")).unwrap();
+            fs::rename(vault.join("original"), &dest).unwrap();
+            assert_eq!(lib.restore(&dest).unwrap(), src);
+            assert_eq!(fs::read(src).unwrap(), b"legacy");
+        });
     }
 
     #[test]

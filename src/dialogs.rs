@@ -1,5 +1,6 @@
 use super::*;
 use library::validate_folder_name;
+use organize::FileIdentity;
 impl raw_window_handle::HasDisplayHandle for App {
     fn display_handle(
         &self,
@@ -19,34 +20,10 @@ impl raw_window_handle::HasWindowHandle for App {
         Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(RawWindowHandle::Win32(raw)) })
     }
 }
-#[derive(PartialEq)]
-struct RecycleIdentity {
-    id: (u64, [u8; 16]),
-    stamp: organize::Stamp,
-}
-
-impl RecycleIdentity {
-    fn read(path: &Path) -> Option<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        };
-        // Query both files and folders without following a replacement link.
-        let file = fs::File::options()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .ok()?;
-        Some(Self {
-            id: platform::file_id(&file)?,
-            stamp: organize::metadata_stamp(&file.metadata().ok()?)?,
-        })
-    }
-}
 
 pub(super) struct RecycleDraft {
     pub(super) paths: Vec<PathBuf>,
-    original: Vec<RecycleIdentity>,
+    original: Vec<FileIdentity>,
 }
 
 impl RecycleDraft {
@@ -54,7 +31,7 @@ impl RecycleDraft {
         let original = paths
             .iter()
             .map(|p| {
-                RecycleIdentity::read(p)
+                FileIdentity::read(p)
                     .ok_or_else(|| format!("无法确认文件身份，已取消删除 · {}", p.display()))
             })
             .collect::<Result<_, _>>()?;
@@ -63,7 +40,7 @@ impl RecycleDraft {
 
     fn verify(&self) -> Result<(), String> {
         for (path, original) in self.paths.iter().zip(&self.original) {
-            if RecycleIdentity::read(path).as_ref() != Some(original) {
+            if FileIdentity::read(path).as_ref() != Some(original) {
                 return Err(format!(
                     "项目已变化或无法访问，整批删除已取消。请重新选择 · {}",
                     path.display()
@@ -278,6 +255,7 @@ impl App {
                 tag,
                 copy: self.prefs.copy,
                 subfolders: self.prefs.subfolders,
+                expected: None,
             },
         );
     }
@@ -451,7 +429,15 @@ impl App {
                     self.notify(e)
                 }
             }
-            Restore(path) => self.start_transfer(vec![path], organize::Operation::Restore),
+            Restore(path) => {
+                match self.library.confirm_legacy_restore(&path, |message| {
+                    confirm_warning("Tuck In · 核对旧版还原记录", &message)
+                }) {
+                    Ok(true) => self.start_transfer(vec![path], organize::Operation::Restore),
+                    Ok(false) => {}
+                    Err(message) => self.notify(message),
+                }
+            }
             Forget(path) => {
                 let msg = format!(
                     "{} 将保留在磁盘上。移除记录后，将无法通过本程序还原到原位置。",
@@ -1020,7 +1006,7 @@ mod recycle_tests {
             assert!(second.verify().is_err());
             assert!(RecycleDraft::capture(vec![path.clone()]).is_err());
             fs::write(&path, "edited").unwrap();
-            let new_id = RecycleIdentity::read(&path).unwrap().id;
+            let new_id = FileIdentity::read(&path).unwrap().id;
             assert_ne!(second.original[0].id, new_id);
             assert!(second.verify().is_err());
         });

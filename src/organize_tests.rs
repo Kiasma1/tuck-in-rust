@@ -38,6 +38,44 @@ fn run(batch: &Batch, lib: &mut Library, rows: &mut [Row]) {
 }
 
 #[test]
+fn mapping_added_after_preview_blocks_move_and_requires_explicit_copy() {
+    fixture(|base| {
+        let (mut batch, mut lib, personal, _) = sample(base);
+        let parent = personal.join("work");
+        let mapped = parent.join("重要");
+        fs::create_dir_all(&mapped).unwrap();
+        let child = mapped.join("report.txt");
+        fs::write(&child, b"keep").unwrap();
+        let mut stale = batch.sources.scan(&lib);
+        assert!(stale[0].selected());
+        lib.mappings.push(mapped);
+        run(&batch, &mut lib, &mut stale);
+        assert!(matches!(stale[0].outcome, Outcome::Failed(_)));
+
+        let mut sheet = Sheet::idle(batch.sources.clone(), false);
+        sheet.rows = batch.sources.scan(&lib);
+        assert!(!sheet.rows[0].selectable());
+        sheet.set_copy_mode(true);
+        assert!(sheet.rows[0].selectable() && !sheet.rows[0].selected());
+        sheet.toggle_group(false);
+        assert_eq!(sheet.jobs(Task::Collect).len(), 1);
+        sheet.set_copy_mode(false);
+        assert!(sheet.jobs(Task::Collect).is_empty());
+        sheet.set_copy_mode(true);
+        assert!(sheet.jobs(Task::Collect).is_empty());
+        sheet.toggle_group(false);
+        batch.copy = true;
+        run(&batch, &mut lib, &mut sheet.rows);
+        assert!(matches!(sheet.rows[0].outcome, Outcome::Copied(_)));
+        assert_eq!(fs::read(child).unwrap(), b"keep");
+        assert_eq!(
+            fs::read(lib.root.join("work/重要/report.txt")).unwrap(),
+            b"keep"
+        );
+    });
+}
+
+#[test]
 fn desktop_skips_inactive_vaults_and_rechecks_previously_selected_folders() {
     fixture(|base| {
         let (mut batch, mut lib, personal, _) = sample(base);
@@ -56,7 +94,7 @@ fn desktop_skips_inactive_vaults_and_rechecks_previously_selected_folders() {
         lib.collect(&file, None, false, false).unwrap();
         lib.change_root(&active).unwrap();
         let mut lib = Library::load(&batch.sources.data, &active);
-        assert_eq!(stamp(&parent), stale[0].stamp);
+        assert_eq!(FileIdentity::read(&parent), stale[0].stamp);
         run(&batch, &mut lib, &mut stale);
         assert!(matches!(stale[0].outcome, Outcome::Failed(_)));
         for (desktop, protected) in [
@@ -371,7 +409,7 @@ fn cross_volume_move_and_restore() {
 
 #[test]
 fn exhaustive_two_row_job_and_selection_model() {
-    // Enumerate 56² row pairs in both preview and report mode, including
+    // Enumerate 64² row pairs in both preview and report mode, including
     // inconsistent inputs such as a checked but protected item.
     fixture(|base| {
         let (batch, _, _, _) = sample(base);
@@ -383,6 +421,7 @@ fn exhaustive_two_row_job_and_selection_model() {
                 path: "file".into(),
                 is_dir: false,
                 reason: (state & 4 != 0).then(String::new),
+                copy_only: false,
             },
             stamp: None,
             outcome: match state / 8 {
@@ -393,11 +432,12 @@ fn exhaustive_two_row_job_and_selection_model() {
                 4 => Outcome::Copied("c".into()),
                 5 => Outcome::Review(String::new()),
                 6 => Outcome::Restored("r".into()),
+                7 => Outcome::Tagged("t".into()),
                 _ => unreachable!(),
             },
         };
-        for a in 0..56 {
-            for b in 0..56 {
+        for a in 0..64 {
+            for b in 0..64 {
                 let states = [a, b];
                 for report in [false, true] {
                     sheet.report = report;
@@ -429,7 +469,13 @@ fn exhaustive_two_row_job_and_selection_model() {
                         assert_eq!(stats.retry, collect.len());
                     }
                     assert_eq!(
-                        stats.moved + stats.copied + stats.restored + stats.failed + stats.kept,
+                        stats.moved
+                            + stats.copied
+                            + stats.restored
+                            + stats.failed
+                            + stats.kept
+                            + stats.review
+                            + stats.tagged,
                         2
                     );
                     if report {
