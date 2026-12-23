@@ -61,8 +61,12 @@ impl Operation {
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            if original.is_none()
-                || (!matches!(self, Self::Collect { .. }) && original != FileIdentity::read(path))
+            let Some(original) = original else {
+                report(i, Outcome::Failed("项目已变化或无法访问，已跳过".into()));
+                continue;
+            };
+            if !matches!(self, Self::Collect { .. })
+                && Some(&original) != FileIdentity::read(path).as_ref()
             {
                 report(i, Outcome::Failed("项目已变化或无法访问，已跳过".into()));
                 continue;
@@ -73,11 +77,9 @@ impl Operation {
                     copy,
                     subfolders,
                     ..
-                } => {
-                    lib.collect_checked(path, tag.as_deref(), *copy, *subfolders, original.as_ref())
-                }
-                Self::Move(dir) => lib.move_to(path, dir).map(Outcome::Moved),
-                Self::Restore => lib.restore(path).map(Outcome::Restored),
+                } => lib.collect_checked(path, tag.as_deref(), *copy, *subfolders, Some(&original)),
+                Self::Move(dir) => lib.move_to_checked(path, dir, &original),
+                Self::Restore => lib.restore_checked(path, &original),
             };
             report(i, result.unwrap_or_else(Outcome::Failed));
         }
@@ -279,7 +281,7 @@ impl App {
                     if !job.reviews.is_empty() {
                         rfd::MessageDialog::new()
                             .set_parent(self)
-                            .set_title("Tuck In · 请核对收纳结果")
+                            .set_title("Tuck In · 请核对传输结果")
                             .set_level(rfd::MessageLevel::Warning)
                             .set_description(job.reviews.join("\n\n"))
                             .show();

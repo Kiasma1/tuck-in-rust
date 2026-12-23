@@ -1,5 +1,65 @@
 use super::*;
 
+pub(super) type FileStats = HashMap<PathBuf, std::io::Result<fs::Metadata>>;
+
+#[derive(Default)]
+pub(super) struct MetadataRefresh {
+    cursor: usize,
+    pending: Option<std::sync::mpsc::Receiver<FileStats>>,
+}
+
+impl MetadataRefresh {
+    // Always check the current viewport, and walk the rest at a bounded rate.
+    // At most one read job can be in flight, even on an offline drive.
+    fn start(&mut self, visible: &[PathBuf], items: &[Item]) {
+        if self.pending.is_some() || items.is_empty() {
+            return;
+        }
+        let start = self.cursor % items.len();
+        let n = items.len().min(64);
+        let mut paths = visible.to_vec();
+        paths.extend(
+            items
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(n)
+                .map(|item| item.path.clone()),
+        );
+        self.cursor = (start + n) % items.len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending = Some(rx);
+        std::thread::spawn(move || {
+            let mut stats = HashMap::with_capacity(paths.len());
+            for path in paths {
+                stats.entry(path).or_insert_with_key(|p| p.metadata());
+            }
+            let _ = tx.send(stats);
+        });
+    }
+
+    fn poll(&mut self) -> Option<FileStats> {
+        let result = self.pending.as_ref()?.try_recv();
+        if matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)) {
+            return None;
+        }
+        self.pending = None;
+        result.ok()
+    }
+}
+
+pub(super) fn update_metadata(items: &mut [Item], stats: &FileStats) -> bool {
+    let mut changed = false;
+    for item in items {
+        if let Some(Ok(meta)) = stats.get(&item.path) {
+            let before = (item.size, item.modified, item.is_dir);
+            item.update(meta);
+            changed |= before != (item.size, item.modified, item.is_dir);
+        }
+    }
+    changed
+}
+
 pub(super) fn toward_panel(edge: usize, velocity: Vec2) -> bool {
     match edge {
         1 => velocity.x < -60.,
@@ -72,7 +132,13 @@ impl App {
                 9 => self.editor.is_some(),
                 14..=16 => self.view == View::All,
                 17 => self.view == View::None && self.show,
-                18 => self.view == View::All && self.files.web_ready(),
+                18 => {
+                    self.view == View::All
+                        && self.files.web_ready()
+                        && self.tag_counts.as_ref().is_some_and(|counts| {
+                            counts.len() == 1 && counts.get(&self.library.tags[1].name) == Some(&1)
+                        })
+                }
                 19 => self.files.active(),
                 20 => self
                     .recycling
@@ -221,6 +287,8 @@ impl App {
         }
         let n = shot.stage;
         if shot.count == 0 {
+            // Scene fixtures replace the library directly, bypassing App::refresh.
+            self.tag_counts = None;
             self.prefs.edge = match n {
                 4 => 1,
                 5 => 2,
@@ -304,9 +372,10 @@ impl App {
             if n == 28 {
                 let path = self.library.root.join("空白静态预览.html");
                 fs::write(&path, "<!doctype html><body><script>document.body.textContent='interactive app'</script>").unwrap();
-                self.library.items = vec![Item::from_path(&path)];
+                // This one-card preview is display-only. Subsequent drag fixtures
+                // journal the live index, which must retain the earlier tag scan.
                 self.view = View::All;
-                self.items = self.library.items.clone();
+                self.items = vec![Item::from_path(&path)];
                 self.files.hide();
             }
             if n == 24 {
@@ -621,13 +690,23 @@ impl App {
                     && self.view != View::Calendar
                     && !self.files.active()
                 {
-                    if self.path.is_empty()
-                        && !matches!(self.view, View::Search | View::Map(_))
-                        && self.library.items.len() < 500
-                    {
-                        self.library.refresh();
+                    if self.folder().is_some() {
+                        self.refresh();
+                    } else {
+                        if let Some(stats) = self.metadata.poll() {
+                            let updated = update_metadata(&mut self.library.items, &stats);
+                            let results_updated = self.search.refresh_cached(&stats);
+                            if updated || results_updated {
+                                self.refresh();
+                            }
+                        }
+                        let items = if self.view == View::Search {
+                            &self.items
+                        } else {
+                            &self.library.items
+                        };
+                        self.metadata.start(&self.files.visible_paths, items);
                     }
-                    self.refresh()
                 }
             }
         }
@@ -1194,6 +1273,46 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_metadata_checks_visible_paths_on_both_sides_of_500() {
+        library::tests::fixture(|dir| {
+            for n in [499usize, 500, 5000] {
+                let mut items: Vec<_> = (0..n)
+                    .map(|i| Item {
+                        path: dir.join(format!("item-{i}")),
+                        ..Default::default()
+                    })
+                    .collect();
+                let path = items[n - 1].path.clone();
+                fs::write(&path, b"updated").unwrap();
+                items[n - 1].tag = "keep".into();
+                let mut work = MetadataRefresh::default();
+                work.start(std::slice::from_ref(&path), &items);
+                work.start(&[], &items);
+                assert_eq!(work.cursor, 64);
+                let stats = work
+                    .pending
+                    .take()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                assert_eq!(stats.len(), 65);
+                assert!(update_metadata(&mut items, &stats));
+                assert_eq!(items[n - 1].size, 7);
+                assert_eq!(items[n - 1].tag, "keep");
+                assert!(!update_metadata(&mut items, &stats));
+                work.start(&[], &items);
+                let next = work
+                    .pending
+                    .take()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+                assert!(next.contains_key(&items[64].path));
+            }
+        });
+    }
 
     #[test]
     fn preview_routes_are_connected_without_covering_blank_space() {

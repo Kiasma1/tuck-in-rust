@@ -642,20 +642,40 @@ struct Vault {
 
 type FileId = (u64, [u8; 16]);
 
-// The index still describes the original files while this record is present.
-// Normal collection is serialized, so there can be only one pending item.
+// Keep the original {tag, copy} layout readable. Relocations have no tag,
+// so an older build cannot mistake an interrupted move for a collection.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct PendingCollection {
+#[serde(untagged)]
+enum TransferKind {
+    Relocate { action: Relocation },
+    Collect { tag: String, copy: bool },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+enum Relocation {
+    WithinVault,
+    OutsideVault,
+    Restore,
+}
+
+// The index still describes the original files while this record is present.
+// Writes are serialized, so there can be only one pending transfer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingTransfer {
     src: PathBuf,
     dest: PathBuf,
-    tag: String,
-    copy: bool,
+    #[serde(flatten)]
+    kind: TransferKind,
     id: FileId,
     directory: bool,
     size: u64,
 }
 
-impl PendingCollection {
+impl PendingTransfer {
+    fn is_copy(&self) -> bool {
+        matches!(self.kind, TransferKind::Collect { copy: true, .. })
+    }
+
     fn destination_id(&self) -> Option<FileId> {
         let file = FileIdentity::read(&self.dest)?;
         if self.directory != file.stamp.directory
@@ -700,7 +720,7 @@ pub struct Library {
     #[serde(default)]
     vaults: HashMap<PathBuf, Vault>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending: Option<PendingCollection>,
+    pending: Option<PendingTransfer>,
     // Set immediately before a filesystem write, including one that may
     // partially succeed. The background worker resets this for each batch.
     #[serde(skip)]
@@ -742,7 +762,7 @@ impl Library {
         match fs::read(&config).and_then(|v| Ok(serde_json::from_slice::<Self>(&v)?)) {
             Ok(mut library) => {
                 library.config = config;
-                library.recover_collection();
+                library.recover_transfer();
                 library.refresh();
                 return library;
             }
@@ -807,25 +827,43 @@ impl Library {
         if let Some(e) = self.load_error() {
             return Err(e.into());
         }
-        if resolved_guard(new) == self.data_root() {
+        let key = |p: &Path| p.to_string_lossy().to_lowercase();
+        let target = resolved_guard(new);
+        if target == self.data_root() {
             return Err("请将收纳目录与应用配置目录分开".into());
         }
-        fs::create_dir_all(new).map_err(|e| e.to_string())?;
-        let target = fs::canonicalize(new).map_err(|e| e.to_string())?;
-        let key = |p: &Path| p.to_string_lossy().to_lowercase();
-        if key(&self.root) == key(new)
-            || fs::canonicalize(&self.root).ok().as_ref() == Some(&target)
-        {
+        if key(&self.root) == key(new) || resolved_guard(&self.root) == target {
+            fs::create_dir_all(new).map_err(|e| e.to_string())?;
             return Ok(());
         }
         let stored = self.vaults.keys().find(|p| key(p) == key(new)).cloned();
+        // Existing legacy vaults must remain selectable to inspect their
+        // indexes. Transfers check overlap separately, even after a switch.
+        if stored.is_none() {
+            let check = |target: &Path| {
+                for root in std::iter::once(&self.root).chain(self.vaults.keys()) {
+                    if protected_entry(new, root, true)
+                        || protected_entry(target, &resolved_guard(root), true)
+                    {
+                        return Err(format!(
+                            "收纳箱不能互相嵌套或重复。请另选与 {} 分开的目录",
+                            root.display()
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            check(&target)?;
+            fs::create_dir_all(new).map_err(|e| e.to_string())?;
+            check(&fs::canonicalize(new).map_err(|e| e.to_string())?)?;
+        }
         self.edit(|lib| {
             let prev = Vault {
                 items: std::mem::take(&mut lib.items),
                 origins: std::mem::take(&mut lib.origins),
             };
             lib.vaults.insert(lib.root.clone(), prev);
-            lib.root = new.to_owned();
+            lib.root = stored.as_deref().unwrap_or(new).to_owned();
             if let Some(next) = stored.and_then(|k| lib.vaults.remove(&k)) {
                 lib.items = next.items;
                 lib.origins = next.origins;
@@ -963,10 +1001,29 @@ impl Library {
         copy: bool,
         subfolders: bool,
     ) -> Result<PathBuf, String> {
-        match self.collect_checked(src, tag, copy, subfolders, None)? {
-            Outcome::Moved(p) | Outcome::Copied(p) | Outcome::Tagged(p) => Ok(p),
+        Self::fixture_path(self.collect_checked(src, tag, copy, subfolders, None)?)
+    }
+
+    #[cfg(test)]
+    pub fn restore(&mut self, path: &Path) -> Result<PathBuf, String> {
+        let original = FileIdentity::read(path).ok_or("文件不可用")?;
+        Self::fixture_path(self.restore_checked(path, &original)?)
+    }
+
+    #[cfg(test)]
+    fn move_to(&mut self, path: &Path, dir: &Path) -> Result<PathBuf, String> {
+        let original = FileIdentity::read(path).ok_or("文件不可用")?;
+        Self::fixture_path(self.move_to_checked(path, dir, &original)?)
+    }
+
+    #[cfg(test)]
+    fn fixture_path(outcome: Outcome) -> Result<PathBuf, String> {
+        match outcome {
+            Outcome::Moved(p) | Outcome::Copied(p) | Outcome::Tagged(p) | Outcome::Restored(p) => {
+                Ok(p)
+            }
             Outcome::Review(message) => Err(message),
-            other => panic!("unexpected collection outcome {other:?}"),
+            other => panic!("unexpected transfer outcome {other:?}"),
         }
     }
 
@@ -1010,6 +1067,11 @@ impl Library {
         {
             return Err("不能收纳保存目录、配置文件或它们的上级目录".into());
         }
+        // Old versions accepted overlapping roots. Keep their indexes intact
+        // and reject new transfers before creating a tag directory there.
+        if self.touches_inactive_vault(&self.root, &resolved_guard(&self.root), true) {
+            return Err("当前收纳箱与其他收纳箱重叠，请先切换到独立目录".into());
+        }
         ensure_transfer_dir(&self.root, &mut self.files_may_have_changed)?;
         let root = fs::canonicalize(&self.root).map_err(|e| e.to_string())?;
         if root == config || same_or_child(&root, &source) {
@@ -1051,11 +1113,23 @@ impl Library {
         let dest = self
             .unique(&dir, &src, meta.is_dir())
             .map_err(|e| e.to_string())?;
-        self.pending = Some(PendingCollection {
+        self.run_transfer(src, dest, &original, TransferKind::Collect { tag, copy })
+    }
+
+    fn run_transfer(
+        &mut self,
+        src: PathBuf,
+        dest: PathBuf,
+        original: &FileIdentity,
+        kind: TransferKind,
+    ) -> Result<Outcome, String> {
+        if self.touches_inactive_vault(&dest, &resolved_guard(&dest), true) {
+            return Err("目标位置与其他收纳箱重叠，请另选目录".into());
+        }
+        self.pending = Some(PendingTransfer {
             src,
             dest,
-            tag,
-            copy,
+            kind,
             id: original.id,
             directory: original.stamp.directory,
             size: original.stamp.len,
@@ -1066,20 +1140,20 @@ impl Library {
         }
         // Check again after the index flush, immediately before the actual transfer.
         let plan = self.pending.take().unwrap();
-        let result = if FileIdentity::read(&plan.src).as_ref() != Some(&original) {
+        let result = if FileIdentity::read(&plan.src).as_ref() != Some(original) {
             Err("项目已变化或无法访问，请重新选择".into())
         } else {
             self.files_may_have_changed = true;
-            match transfer(&plan.src, &plan.dest, copy) {
-                Ok(()) => Ok(self.finish_collection(&plan)),
+            match transfer(&plan.src, &plan.dest, plan.is_copy()) {
+                Ok(()) => Ok(self.finish_transfer(&plan)),
                 Err(e) if !absent(&plan.dest) => Ok(plan.review(&e.to_string())),
-                Err(e) => Err(format!("{e} · 收纳位置 {}", plan.dest.display())),
+                Err(e) => Err(format!("{e} · 目标位置 {}", plan.dest.display())),
             }
         };
         if let Err(e) = self.save() {
             // The last durable snapshot still has the pending record. Never
             // overwrite it with the next item or retry an unconfirmed move.
-            let message = format!("无法确认收纳结果，请重启核对。{e}");
+            let message = format!("无法确认传输结果，请重启核对。{e}");
             let review = plan.review(&message);
             self.error = Some(message);
             return Ok(review);
@@ -1087,11 +1161,11 @@ impl Library {
         result
     }
 
-    fn finish_collection(&mut self, plan: &PendingCollection) -> Outcome {
+    fn finish_transfer(&mut self, plan: &PendingTransfer) -> Outcome {
         let Some(id) = plan.destination_id() else {
             return plan.review("无法确认目标文件");
         };
-        if !plan.copy {
+        if !plan.is_copy() {
             if !absent(&plan.src) {
                 return plan.review("无法确认原件已移除");
             }
@@ -1099,26 +1173,55 @@ impl Library {
                 return plan.review("目标文件身份已变化");
             }
         }
-        self.record_collection(plan, id);
-        if plan.copy {
-            Outcome::Copied(plan.dest.clone())
-        } else {
-            Outcome::Moved(plan.dest.clone())
+        self.record_transfer(plan, id);
+        match plan.kind {
+            TransferKind::Collect { copy: true, .. } => Outcome::Copied(plan.dest.clone()),
+            TransferKind::Relocate {
+                action: Relocation::Restore,
+            } => Outcome::Restored(plan.dest.clone()),
+            _ => Outcome::Moved(plan.dest.clone()),
         }
     }
 
-    fn record_collection(&mut self, plan: &PendingCollection, id: FileId) {
-        let PendingCollection {
+    fn record_transfer(&mut self, plan: &PendingTransfer, id: FileId) {
+        let PendingTransfer {
             src,
             dest,
-            tag,
-            copy,
             directory,
             ..
         } = plan;
+        self.relocate_file_colors((!plan.is_copy()).then_some(src), dest);
+        let (tag, copy) = match &plan.kind {
+            TransferKind::Collect { tag, copy } => (tag, *copy),
+            TransferKind::Relocate { action } => {
+                match action {
+                    Relocation::WithinVault => {
+                        self.relocate(src, Some(dest));
+                        // A confirmed cross-volume move gives the file a new identity.
+                        if id != plan.id {
+                            if let Some(item) = self
+                                .items
+                                .iter_mut()
+                                .find(|i| i.path == *dest && i.restore_id == Some(plan.id))
+                            {
+                                item.restore_id = Some(id);
+                            }
+                        }
+                    }
+                    Relocation::OutsideVault => self.relocate(src, None),
+                    Relocation::Restore => {
+                        self.items.retain(|i| i.path != *src);
+                        self.origins.remove(src);
+                        if *directory {
+                            self.relocate(src, Some(dest));
+                        }
+                    }
+                }
+                return;
+            }
+        };
         self.items.retain(|i| i.path != *src);
         self.origins.remove(src);
-        self.relocate_file_colors((!*copy).then_some(src), dest);
         let mut item = Item::from_path(dest);
         item.tag.clone_from(tag);
         if !copy {
@@ -1136,17 +1239,17 @@ impl Library {
 
     // Recovery only updates metadata. Never move, retry or delete a file
     // based on a record found on disk. A partial copy needs a human check.
-    fn recover_collection(&mut self) {
+    fn recover_transfer(&mut self) {
         let Some(plan) = self.pending.take() else {
             return;
         };
-        if !plan.copy && absent(&plan.src) && plan.destination_id() == Some(plan.id) {
-            self.record_collection(&plan, plan.id);
+        if !plan.is_copy() && absent(&plan.src) && plan.destination_id() == Some(plan.id) {
+            self.record_transfer(&plan, plan.id);
         } else if !absent(&plan.dest)
             || FileIdentity::read(&plan.src).is_none_or(|source| source.id != plan.id)
         {
             self.pending = Some(plan);
-            self.error = Some("上次收纳中断，请重启核对原件和目标位置".into());
+            self.error = Some("上次传输中断，请重启核对原件和目标位置".into());
             return;
         }
         if let Err(e) = self.save() {
@@ -1162,7 +1265,7 @@ impl Library {
             return Ok(true);
         };
         if !confirm(format!(
-            "上次收纳中断，无法确认文件是否完整。请先核对两处内容。\n\n原位置：{}\n目标位置：{}\n\n确定：保留现有文件和收纳前的索引，结束本次记录。\n取消：退出程序，下次启动时重新检查。",
+            "上次传输中断，无法确认文件是否完整。请先核对两处内容。\n\n原位置：{}\n目标位置：{}\n\n确定：保留现有文件和传输前的索引，结束本次记录。\n取消：退出程序，下次启动时重新检查。",
             plan.src.display(), plan.dest.display()
         )) {
             return Ok(false);
@@ -1207,7 +1310,11 @@ impl Library {
         Ok(true)
     }
 
-    pub fn restore(&mut self, path: &Path) -> Result<PathBuf, String> {
+    pub(crate) fn restore_checked(
+        &mut self,
+        path: &Path,
+        original: &FileIdentity,
+    ) -> Result<Outcome, String> {
         let origin = self.origins.get(path).ok_or("仅移动收纳的文件可以还原")?;
         self.check_source(path)?;
         let expected = self
@@ -1217,12 +1324,9 @@ impl Library {
             .and_then(|i| i.restore_id)
             .ok_or("缺少文件身份，请先核对旧版收纳记录")?;
         let parent = origin.parent().ok_or("原位置无效")?;
-        let verify = || {
-            FileIdentity::read(path)
-                .filter(|file| file.id == expected)
-                .ok_or("文件身份已变化或无法确认，已取消还原。请检查同名文件")
-        };
-        let directory = verify()?.stamp.directory;
+        if original.id != expected {
+            return Err("文件身份已变化或无法确认，已取消还原。请检查同名文件".into());
+        }
         let actual = resolved_guard(parent);
         if self.touches_inactive_vault(parent, &actual, false) {
             return Err("原位置已属于其他收纳箱，已取消还原".into());
@@ -1232,28 +1336,16 @@ impl Library {
         }
         ensure_transfer_dir(parent, &mut self.files_may_have_changed)?;
         let dest = self
-            .unique(parent, origin, directory)
+            .unique(parent, origin, original.stamp.directory)
             .map_err(|e| e.to_string())?;
-        self.save()?;
-        verify()?;
-        self.files_may_have_changed = true;
-        transfer(path, &dest, false).map_err(|e| format!("还原失败，{e}"))?;
-        if !absent(path) {
-            return Err(format!(
-                "已写入 {}，但无法确认收纳箱中的原件已移除，请检查两处文件",
-                dest.display()
-            ));
-        }
-        self.edit(|lib| {
-            lib.items.retain(|i| i.path != path);
-            lib.origins.remove(path);
-            if directory {
-                lib.relocate(path, Some(&dest));
-            }
-            lib.relocate_file_colors(Some(path), &dest);
-        })
-        .map_err(|e| format!("已还原到 {}，但记录清理失败。{e}", dest.display()))?;
-        Ok(dest)
+        self.run_transfer(
+            path.to_owned(),
+            dest,
+            original,
+            TransferKind::Relocate {
+                action: Relocation::Restore,
+            },
+        )
     }
 
     fn edit(&mut self, change: impl FnOnce(&mut Self)) -> Result<(), String> {
@@ -1262,6 +1354,37 @@ impl Library {
         next.save()?;
         *self = next;
         Ok(())
+    }
+
+    pub(crate) fn add_mapping(&mut self, path: PathBuf) -> Result<(), String> {
+        let key = path.to_string_lossy().to_lowercase();
+        if self
+            .mappings
+            .iter()
+            .any(|p| p.to_string_lossy().to_lowercase() == key)
+        {
+            return Err("该文件夹已经映射".into());
+        }
+        self.edit(|lib| lib.mappings.push(path))
+    }
+
+    pub(crate) fn remove_mapping(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.mappings.len() {
+            return Err("找不到映射目录".into());
+        }
+        self.edit(|lib| {
+            lib.mappings.remove(index);
+        })
+    }
+
+    pub(crate) fn reorder_tag(&mut self, from: usize, to: usize) -> Result<(), String> {
+        if from >= self.tags.len() || to >= self.tags.len() {
+            return Err("找不到标签".into());
+        }
+        self.edit(|lib| {
+            let tag = lib.tags.remove(from);
+            lib.tags.insert(to, tag);
+        })
     }
 
     pub fn file_colors(&self) -> &HashMap<PathBuf, FileColor> {
@@ -1296,10 +1419,6 @@ impl Library {
                 }
             }
         })
-    }
-
-    fn has_file_colors(&self, root: &Path) -> bool {
-        self.file_colors.keys().any(|path| path.starts_with(root))
     }
 
     fn relocate_file_colors(&mut self, src: Option<&Path>, dst: &Path) {
@@ -1406,7 +1525,12 @@ impl Library {
         Ok(())
     }
 
-    pub fn move_to(&mut self, src: &Path, dir: &Path) -> Result<PathBuf, String> {
+    pub(crate) fn move_to_checked(
+        &mut self,
+        src: &Path,
+        dir: &Path,
+        original: &FileIdentity,
+    ) -> Result<Outcome, String> {
         self.check_source(src)?;
         let dest = fs::canonicalize(dir).map_err(|e| e.to_string())?;
         let source = fs::canonicalize(src).map_err(|e| e.to_string())?;
@@ -1427,25 +1551,19 @@ impl Library {
             return Err("已在此文件夹中".into());
         }
         let dst = self
-            .unique(dir, src, source.is_dir())
+            .unique(dir, src, original.stamp.directory)
             .map_err(|e| e.to_string())?;
-        self.files_may_have_changed = true;
-        transfer(src, &dst, false).map_err(|e| e.to_string())?;
-        if src.try_exists().unwrap_or(true) {
-            return Err("未能确认原件已移走，请检查两处文件".into());
-        }
-        let inside = same_or_child(&dest, &resolved_guard(&self.root));
-        if self.items.iter().any(|i| i.path.starts_with(src))
-            || self.has_file_colors(src)
-            || self.has_file_colors(&dst)
-        {
-            self.edit(|lib| {
-                lib.relocate(src, inside.then_some(&dst));
-                lib.relocate_file_colors(Some(src), &dst);
-            })
-            .map_err(|e| format!("已移到 {}，更新索引失败 · {e}", dst.display()))?;
-        }
-        Ok(dst)
+        let action = if same_or_child(&dest, &resolved_guard(&self.root)) {
+            Relocation::WithinVault
+        } else {
+            Relocation::OutsideVault
+        };
+        self.run_transfer(
+            src.to_owned(),
+            dst,
+            original,
+            TransferKind::Relocate { action },
+        )
     }
 
     // Rebase whole subtrees, including independently tagged or restorable children.
@@ -1559,11 +1677,12 @@ impl Library {
         if let Some(tag) = &mut replacement {
             tag.origin = index.map_or(TagOrigin::Custom, |i| self.tags[i].origin);
             validate_folder_name(&tag.name).map_err(|e| format!("标签名无效。{e}"))?;
+            let name = tag.name.to_lowercase();
             if self
                 .tags
                 .iter()
                 .enumerate()
-                .any(|(i, t)| Some(i) != index && t.name.eq_ignore_ascii_case(&tag.name))
+                .any(|(i, t)| Some(i) != index && t.name.to_lowercase() == name)
             {
                 return Err("请使用合法且不重复的标签名".into());
             }
@@ -1614,6 +1733,98 @@ pub(crate) mod tests {
         assert_eq!(actual.parent(), Some(root.as_path()));
         assert_eq!(actual, dir);
         fs::remove_dir_all(actual).unwrap();
+    }
+
+    #[test]
+    fn vault_switch_rejects_parents_children_and_inactive_roots_before_creation() {
+        fixture(|base| {
+            let first = base.join("first");
+            let child = first.join("nested");
+            let second = base.join("second");
+            let mut lib = Library::load(&base.join("cfg"), &first);
+            assert!(lib.change_root(&child).is_err());
+            assert!(lib.change_root(base).is_err());
+            assert!(!child.exists() && lib.root == first);
+            lib.change_root(&second).unwrap();
+            assert!(lib.change_root(&child).is_err());
+            assert!(!child.exists() && lib.root == second);
+            lib.change_root(&first).unwrap();
+            assert_eq!(lib.root, first);
+        });
+    }
+
+    #[test]
+    fn legacy_nested_indexes_remain_selectable_but_protected_after_switching_away() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let a = base.join("A");
+            let b = a.join("B");
+            let c = base.join("C");
+            fs::create_dir_all(&b).unwrap();
+            let parent_file = a.join("parent.txt");
+            let child_file = b.join("child.txt");
+            let outside = base.join("outside.txt");
+            for path in [&parent_file, &child_file, &outside] {
+                fs::write(path, b"keep").unwrap();
+            }
+            let mut lib = Library::load(&cfg, &a);
+            lib.items.push(Item::from_path(&parent_file));
+            lib.vaults.insert(
+                b.clone(),
+                Vault {
+                    items: vec![Item::from_path(&child_file)],
+                    ..Vault::default()
+                },
+            );
+            lib.change_root(&c).unwrap();
+            let mut lib = Library::load(&cfg, &c);
+            let new = b.join("unregistered");
+            for (root, own, other) in [
+                (&a, &parent_file, &child_file),
+                (&b, &child_file, &parent_file),
+            ] {
+                lib.change_root(root).unwrap();
+                assert_eq!(lib.items.len(), 1);
+                assert_eq!(lib.items[0].path, *own);
+                assert!(lib.check_source(other).is_err());
+                assert!(lib.collect(&outside, None, false, false).is_err());
+                assert!(lib.change_root(&new).is_err());
+                assert_eq!(lib.root, *root);
+                lib.change_root(&c).unwrap();
+            }
+            assert!(!new.exists());
+            assert_eq!(fs::read(outside).unwrap(), b"keep");
+        });
+    }
+
+    #[test]
+    fn legacy_overlapping_vaults_never_receive_new_files() {
+        for parent_active in [false, true] {
+            fixture(|base| {
+                let cfg = base.join("cfg");
+                let parent = base.join("A");
+                let child = parent.join("B");
+                let (active, old) = if parent_active {
+                    (parent, child)
+                } else {
+                    (child, parent)
+                };
+                let mut lib = Library::load(&cfg, &active);
+                lib.vaults.insert(old, Vault::default());
+                lib.save().unwrap();
+                let mut lib = Library::load(&cfg, &active);
+                let src = base.join("report.csv");
+                fs::write(&src, b"keep").unwrap();
+                for copy in [true, false] {
+                    assert!(lib.collect(&src, None, copy, true).is_err());
+                }
+                assert!(!active.exists() && lib.items.is_empty());
+                assert_eq!(fs::read(&src).unwrap(), b"keep");
+                lib.change_root(&base.join("separate")).unwrap();
+                let moved = lib.collect(&src, None, false, false).unwrap();
+                assert_eq!(lib.restore(&moved).unwrap(), src);
+            });
+        }
     }
 
     #[test]
@@ -2386,6 +2597,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_mapping_and_tag_order_commits_preserve_protection_and_priority() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let mut lib = Library::load(&cfg, &vault);
+            let folder = base.join("mapped");
+            fs::create_dir(&folder).unwrap();
+            lib.add_mapping(folder.clone()).unwrap();
+            let first = lib.tags[0].name.clone();
+            let saved = lib.config.clone();
+            lib.config = cfg.join("blocked");
+            fs::create_dir(&lib.config).unwrap();
+            assert!(lib.remove_mapping(0).is_err());
+            assert!(lib.add_mapping(base.join("another")).is_err());
+            assert!(lib.reorder_tag(0, 1).is_err());
+            assert_eq!(lib.tags[0].name, first);
+            assert_eq!(lib.mappings, std::slice::from_ref(&folder));
+            assert!(lib.check_source(&folder).is_err());
+            lib.config = saved;
+            lib.remove_mapping(0).unwrap();
+            lib.reorder_tag(0, 1).unwrap();
+            let saved = Library::load(&cfg, &vault);
+            assert_eq!(saved.tags[1].name, first);
+            assert!(saved.mappings.is_empty() && saved.check_source(&folder).is_ok());
+        });
+    }
+
+    #[test]
+    fn tag_edits_use_the_same_unicode_case_rule_as_export() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let mut lib = Library::load(&cfg, &vault);
+            let named = |name: &str| {
+                Some(Tag {
+                    name: name.into(),
+                    ..Tag::default()
+                })
+            };
+            let i = lib.tags.len();
+            lib.set_tag(None, named("École")).unwrap();
+            assert!(lib.set_tag(None, named("école")).is_err());
+            assert!(lib.set_tag(Some(0), named("ÉCOLE")).is_err());
+            lib.set_tag(Some(i), named("école")).unwrap();
+            let saved = Library::load(&cfg, &vault);
+            assert_eq!(saved.tags.len(), i + 1);
+            assert_eq!(saved.tags[i].name, "école");
+        });
+    }
+
+    #[test]
     fn failed_index_commit_rolls_back_tagged_trees() {
         fixture(|base| {
             let cfg = base.join("cfg");
@@ -2603,7 +2865,7 @@ pub(crate) mod tests {
         })
     }
 
-    fn staged(base: &Path, copy: bool) -> (Library, PendingCollection) {
+    fn staged(base: &Path, copy: bool) -> (Library, PendingTransfer) {
         let mut lib = Library::load(&base.join("cfg"), &base.join("vault"));
         fs::create_dir(&lib.root).unwrap();
         let src = base.join("report.csv");
@@ -2611,18 +2873,132 @@ pub(crate) mod tests {
         lib.tag_reference(&src, "应用").unwrap();
         lib.set_file_colors(std::slice::from_ref(&src), Some(FileColor::Red))
             .unwrap();
-        let plan = PendingCollection {
+        let plan = PendingTransfer {
             id: FileIdentity::read(&src).unwrap().id,
             src,
             dest: lib.root.join("report.csv"),
             directory: false,
             size: 8,
-            tag: "文档资料".into(),
-            copy,
+            kind: TransferKind::Collect {
+                tag: "文档资料".into(),
+                copy,
+            },
         };
         lib.pending = Some(plan.clone());
         lib.save().unwrap();
         (lib, plan)
+    }
+
+    #[test]
+    fn unwritable_index_stops_both_move_and_restore_before_transfer() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let mut lib = Library::load(&cfg, &vault);
+            let src = base.join("original.txt");
+            fs::write(&src, b"keep").unwrap();
+            let stored = lib.collect(&src, None, false, false).unwrap();
+            let sub = vault.join("sub");
+            fs::create_dir(&sub).unwrap();
+            let before = fs::read(&lib.config).unwrap();
+            let lock = {
+                use std::os::windows::fs::OpenOptionsExt;
+                File::options()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&lib.config)
+                    .unwrap()
+            };
+            assert!(lib.move_to(&stored, &sub).is_err());
+            assert!(lib.restore(&stored).is_err());
+            drop(lock);
+            assert_eq!(fs::read(&lib.config).unwrap(), before);
+            assert_eq!(fs::read(&stored).unwrap(), b"keep");
+            assert!(!sub.join("original.txt").exists() && !src.exists());
+            assert!(lib.pending.is_none());
+            let moved = lib.move_to(&stored, &sub).unwrap();
+            assert_eq!(lib.restore(&moved).unwrap(), src);
+        });
+    }
+
+    #[test]
+    fn interrupted_direct_transfers_recover_index_color_and_exact_destination_once() {
+        for action in [
+            Relocation::WithinVault,
+            Relocation::OutsideVault,
+            Relocation::Restore,
+        ] {
+            fixture(|base| {
+                let cfg = base.join("cfg");
+                let vault = base.join("vault");
+                let mut lib = Library::load(&cfg, &vault);
+                let src = base.join("original.txt");
+                fs::write(&src, b"keep").unwrap();
+                let stored = lib.collect(&src, None, false, false).unwrap();
+                lib.set_file_colors(std::slice::from_ref(&stored), Some(FileColor::Blue))
+                    .unwrap();
+                let folder = match action {
+                    Relocation::WithinVault => vault.join("sub"),
+                    Relocation::OutsideVault => base.join("mapped"),
+                    Relocation::Restore => base.to_owned(),
+                };
+                fs::create_dir_all(&folder).unwrap();
+                let existing = folder.join("original.txt");
+                fs::write(&existing, b"other").unwrap();
+                let dest = lib.unique(&folder, &src, false).unwrap();
+                assert_eq!(dest, folder.join("original (1).txt"));
+                let file = FileIdentity::read(&stored).unwrap();
+                lib.pending = Some(PendingTransfer {
+                    id: file.id,
+                    size: file.stamp.len,
+                    directory: false,
+                    src: stored.clone(),
+                    dest: dest.clone(),
+                    kind: TransferKind::Relocate { action },
+                });
+                lib.save().unwrap();
+                // Simulate a completed rename followed by process termination before commit.
+                fs::rename(&stored, &dest).unwrap();
+                for _ in 0..2 {
+                    let saved = Library::load(&cfg, &vault);
+                    assert!(saved.load_error().is_none() && saved.pending.is_none());
+                    assert!(!saved.has_record(&stored) && !saved.has_origin(&stored));
+                    assert_eq!(saved.file_colors.len(), 1);
+                    assert_eq!(saved.file_colors[&dest], FileColor::Blue);
+                    if matches!(action, Relocation::WithinVault) {
+                        assert_eq!(saved.items.len(), 1);
+                        assert_eq!(saved.items[0].path, dest);
+                        assert_eq!(saved.origins[&dest], src);
+                        assert_eq!(saved.items[0].restore_id, Some(file.id));
+                    } else {
+                        assert!(saved.items.is_empty() && saved.origins.is_empty());
+                    }
+                    assert_eq!(fs::read(&dest).unwrap(), b"keep");
+                    assert_eq!(fs::read(&existing).unwrap(), b"other");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn interrupted_relocation_with_another_identity_requires_review() {
+        fixture(|base| {
+            let (mut lib, mut plan) = staged(base, false);
+            plan.kind = TransferKind::Relocate {
+                action: Relocation::OutsideVault,
+            };
+            lib.pending = Some(plan.clone());
+            lib.save().unwrap();
+            let original = base.join("kept");
+            fs::rename(&plan.src, &original).unwrap();
+            fs::write(&plan.dest, b"new file").unwrap();
+            let mut saved = Library::load(&base.join("cfg"), &lib.root);
+            assert!(saved.load_error().is_some() && saved.pending.is_some());
+            assert!(saved.review_interrupted(|_| true).unwrap());
+            assert!(saved.has_record(&plan.src));
+            assert_eq!(fs::read(original).unwrap(), b"original");
+            assert_eq!(fs::read(&plan.dest).unwrap(), b"new file");
+        });
     }
 
     #[test]
@@ -2656,7 +3032,7 @@ pub(crate) mod tests {
                 assert!(saved.pending.is_none() && saved.load_error().is_none());
                 assert_eq!(saved.items.len(), 1);
                 assert_eq!(saved.items[0].path, plan.dest);
-                assert_eq!(saved.items[0].tag, plan.tag);
+                assert_eq!(saved.items[0].tag, "文档资料");
                 assert_eq!(saved.origins[&plan.dest], plan.src);
                 assert_eq!(saved.file_colors[&plan.dest], FileColor::Red);
                 assert_eq!(saved.items[0].restore_id, Some(plan.id));
@@ -2740,7 +3116,7 @@ pub(crate) mod tests {
         fixture(|base| {
             let (mut lib, plan) = staged(base, false);
             fs::copy(&plan.src, &plan.dest).unwrap();
-            let Outcome::Review(text) = lib.finish_collection(&plan) else {
+            let Outcome::Review(text) = lib.finish_transfer(&plan) else {
                 panic!("false move result")
             };
             assert!(

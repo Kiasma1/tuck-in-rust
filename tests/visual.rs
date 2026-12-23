@@ -134,6 +134,15 @@ fn visual_check() {
         .iter()
         .any(|(path, color)| path.ends_with("蓝色样例.txt") && color == "blue"));
     let items = saved["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        15,
+        "drag fixtures must retain the classified library"
+    );
+    assert!(!items.iter().any(|item| item["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("空白静态预览.html")));
     assert_eq!(items.iter().filter(|item| item["tag"] == "稿件").count(), 4);
     assert!(items.iter().any(
         |item| item["path"].as_str().unwrap().ends_with("山谷旅行.html")

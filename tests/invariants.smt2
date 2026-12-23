@@ -23,27 +23,51 @@
 (pop)
 
 ; transfer::Watch. -1 missing, 0 fresh, 1 stable once, 2..4 retry,
-; 5 exhausted until the fingerprint changes, 255 baseline/restored/success.
-; The transition for a present name is independent of every other name.
+; 5 exhausted until the fingerprint changes, 255 settled until absent.
+; obs models a present, identifiable file. Polling and completion are
+; separate: a worker can complete even for a baseline or manually added file.
 (declare-const ready Bool)
 (declare-const same Bool)
 (declare-const old Int)
 (define-fun emit ((n Int) (s Bool)) Bool (and ready (<= 1 n 4) s))
-(define-fun obs ((n Int) (s Bool) (success Bool)) Int
-  (ite (or (not ready) (= n 255) (and (emit n s) success)) 255
+(define-fun obs ((n Int) (s Bool)) Int
+  (ite (or (not ready) (= n 255)) 255
     (ite (or (= n (- 1)) (not s)) 0
       (ite (= n 5) 5 (+ n 1)))))
+; For one normalized name, src/dst say whether it matches each path.
+; A verified move removes the source key, then settles the destination.
+(declare-datatype WatchOutcome ((Moved) (Copied) (Tagged) (Restored) (Review) (Other)))
+(define-fun completed ((n Int) (outcome WatchOutcome) (src Bool) (dst Bool)) Int
+  (ite (= outcome Moved) (ite dst 255 (ite src (- 1) n))
+    (ite (= outcome Restored) (ite dst 255 n)
+      (ite (and src (or (= outcome Copied) (= outcome Tagged) (= outcome Review))) 255 n))))
+(define-fun third-only ((n Int)) Bool
+  (let ((first (obs n same)))
+    (and (not (emit n same)) (not (emit first true))
+         (emit (obs first true) true))))
+(declare-const outcome WatchOutcome)
+(declare-const src Bool)
+(declare-const dst Bool)
+(define-fun after () Int (completed old outcome src dst))
 (push)
 (assert (or (<= (- 1) old 5) (= old 255)))
-(assert (or (and (not ready) (or (emit old same) (not (= (obs old same false) 255))))
-            (not (= (obs 255 same false) 255)) (emit 255 same)
-            (and (emit old same) (not (= (obs old same true) 255)))
-            (and (emit old same) (not (= (obs old same false) (+ old 1))))
+(assert (or (and (not ready) (or (emit old same) (not (= (obs old same) 255))))
+            (not (= (obs 255 same) 255)) (emit 255 same)
+            (and (emit old same) (not (= (obs old same) (+ old 1))))
             (and ready (<= 1 old 4) (not (emit old true)))
-            (and ready (or (emit 5 true) (not (= (obs 5 true false) 5))))
-            (and ready (< old 255) (not (= (obs old false false) 0)))
-            (and ready (or (emit (- 1) same) (emit (obs (- 1) same false) true)
-                           (not (emit (obs (obs (- 1) same false) true false) true))))))
+            (and ready (or (emit 5 true) (not (= (obs 5 true) 5))))
+            (and ready (< old 255) (not (= (obs old false) 0)))
+            (and ready (not (third-only (- 1))))
+            ; No absent poll is required before the same source name returns.
+            (and ready (not (third-only (completed old Moved true false))))
+            (and (= outcome Moved) src (not dst) (not (= after (- 1))))
+            (and dst (or (= outcome Moved) (= outcome Restored)) (not (= after 255)))
+            (and src (or (= outcome Copied) (= outcome Tagged) (= outcome Review))
+                 (not (= after 255)))
+            (and (not (= after old))
+                 (or (= outcome Other) (and (not src) (not dst))
+                     (and (= outcome Restored) (not dst))
+                     (and (not src) (or (= outcome Copied) (= outcome Tagged) (= outcome Review)))))))
 (check-sat)
 (pop)
 

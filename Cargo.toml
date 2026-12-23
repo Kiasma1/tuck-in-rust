@@ -1,6 +1,6 @@
 [package]
 name = "tuck-in"
-version = "1.6.15"
+version = "1.6.18"
 edition = "2021"
 license = "MIT"
 build = "build.rs"

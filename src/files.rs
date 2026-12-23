@@ -6,7 +6,10 @@ use crate::{
     tr,
 };
 use egui::*;
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 #[path = "groups.rs"]
 mod groups;
 
@@ -143,6 +146,7 @@ impl DirectoryState {
 #[derive(Default)]
 pub struct Files {
     pub(super) directory: DirectoryState,
+    pub(super) visible_paths: Vec<PathBuf>,
     cache: Cache,
     groups: groups::Store,
     #[cfg(windows)]
@@ -158,7 +162,7 @@ pub struct Files {
     query: String,
     status: String,
     selected: HashSet<PathBuf>,
-    selected_groups: usize,
+    selected_groups: HashMap<PathBuf, Vec<PathBuf>>,
     anchor: Option<PathBuf>,
     range_end: Option<PathBuf>,
     mark: Option<(Pos2, HashSet<PathBuf>)>,
@@ -738,9 +742,9 @@ impl Files {
         self.mark = None;
         self.drag_paths.clear();
         self.signature.clear();
+        self.visible_paths.clear();
         self.order = FileOrder::default();
         self.clear_selection();
-        self.selected_groups = 0;
         self.filter = 0;
         self.directory = DirectoryState::Ready;
     }
@@ -762,6 +766,7 @@ impl Files {
     }
     fn clear_selection(&mut self) {
         self.selected.clear();
+        self.selected_groups.clear();
         self.anchor = None;
         self.range_end = None;
     }
@@ -807,6 +812,40 @@ impl Files {
     }
     fn count_groups(&self, tiles: &groups::Tiles<'_>) -> usize {
         tiles.keys().filter(|p| self.selected.contains(*p)).count()
+    }
+
+    // A tile uses its first shortcut's path. Reusing that path after folding
+    // or unfolding can change the files affected by a drag or tag action.
+    fn group_selection_changed(&self, tiles: &groups::Tiles<'_>) -> bool {
+        !self.selected.is_empty()
+            && (self.count_groups(tiles) != self.selected_groups.len()
+                || self.selected_groups.iter().any(|(head, members)| {
+                    tiles
+                        .get(head)
+                        .is_none_or(|tile| tile.children.iter().map(|i| &i.path).ne(members))
+                })
+                || tiles.values().any(|tile| {
+                    tile.children
+                        .iter()
+                        .skip(1)
+                        .any(|i| self.selected.contains(&i.path))
+                }))
+    }
+
+    fn remember_groups(&mut self, tiles: &groups::Tiles<'_>) {
+        self.selected_groups
+            .retain(|p, _| self.selected.contains(p));
+        if self.selected.is_empty() {
+            return;
+        }
+        for (head, tile) in tiles {
+            if self.selected.contains(head) && !self.selected_groups.contains_key(head) {
+                self.selected_groups.insert(
+                    head.clone(),
+                    tile.children.iter().map(|i| i.path.clone()).collect(),
+                );
+            }
+        }
     }
 
     // A tile's path belongs to its first member. Never delete that member,
@@ -1066,17 +1105,9 @@ impl Files {
         if !same && !hover || item.is_dir || !ui.is_rect_visible(thumb) {
             return false;
         }
-        let suffix = ext(&item.path);
-        let movie = crate::library::VIDEOS
-            .split_ascii_whitespace()
-            .any(|s| s == suffix);
-        if !movie
-            && !crate::library::AUDIO
-                .split_ascii_whitespace()
-                .any(|s| s == suffix)
-        {
+        let Some(kind) = crate::preview::media_kind(&ext(&item.path)) else {
             return false;
-        }
+        };
         let p = ui.painter().with_clip_rect(thumb);
         let mid = thumb.center();
         let mut playing = false;
@@ -1170,7 +1201,7 @@ impl Files {
                 if !same {
                     self.inline = Some((
                         item.path.clone(),
-                        Playback::start(ui.ctx(), item.path.clone(), movie),
+                        Playback::start(ui.ctx(), item.path.clone(), kind),
                     ));
                 }
                 self.inline_visible = true;
@@ -1478,6 +1509,7 @@ impl Files {
         can_back: bool,
     ) -> Option<Action> {
         self.inline_visible = false;
+        let mut visible = 0;
         let pending = self.action.take();
         let tags = &library.tags;
         if !self
@@ -1532,11 +1564,10 @@ impl Files {
         } else {
             groups::Tiles::new()
         };
-        // Switching to list view or reordering the group must not replace a
-        // selected tile with its first shortcut or leave a partial selection.
-        if self.selected_groups != 0 && self.count_groups(&tiles) < self.selected_groups {
+        if self.group_selection_changed(&tiles) {
             self.clear_selection();
             self.menu = None;
+            self.mark = None;
         }
         if self.selected.len() == 1 {
             self.selected
@@ -1798,6 +1829,16 @@ impl Files {
                     for i in (start * cols)..(end * cols).min(sorted.len()) {
                         let item = sorted[i];
                         let cell = bounds(i);
+                        if !self.linked && cell.intersects(body) {
+                            if let Some(old) = self.visible_paths.get_mut(visible) {
+                                if old != &item.path {
+                                    old.clone_from(&item.path);
+                                }
+                            } else {
+                                self.visible_paths.push(item.path.clone());
+                            }
+                            visible += 1;
+                        }
                         let resp = ui
                             .interact(cell, ui.id().with(&item.path), Sense::click_and_drag())
                             .on_hover_cursor(CursorIcon::PointingHand);
@@ -2056,7 +2097,7 @@ impl Files {
         line(p, pos2(r.left(), footer), pos2(r.right(), footer), gray(44));
         let x = r.left() + 16.;
         let y = footer + 17.;
-        self.selected_groups = self.count_groups(&tiles);
+        self.remember_groups(&tiles);
         if let Some(message) = &self.groups.error {
             clipped(
                 p,
@@ -2085,7 +2126,7 @@ impl Files {
                     self.show_menu(item, pos2(x + 170., y), true);
                 }
             }
-            if self.selected_groups > 0 {
+            if !self.selected_groups.is_empty() {
                 clipped(
                     p,
                     rect(x + 286., y - 9., r.width() - 318., 18.),
@@ -2109,7 +2150,7 @@ impl Files {
                 "读入目录后可以添加文件夹和拖入文件"
             } else if search {
                 "↑↓ 选择 · 回车打开 · 空格快速预览 · 拖动任意行直接拖入微信 / 桌面 / 软件"
-            } else if self.selected_groups > 0 {
+            } else if !self.selected_groups.is_empty() {
                 GROUP_DELETE_HINT
             } else if grouping {
                 "空白处拖动可框选多个 · 拖到另一应用中间合并分组 · 拖到左侧标签跨分类移动 · 双击启动"
@@ -2153,6 +2194,7 @@ impl Files {
             self.popup(ui, r, &sorted, search, &tiles, library);
             self.expanded_group(ui, r, &tiles);
         }
+        self.visible_paths.truncate(visible);
         let action = pending.or_else(|| self.action.take());
         #[cfg(windows)]
         if !self.inline_visible
@@ -2194,6 +2236,22 @@ impl Files {
             .filter(|_| !batch && matches!(menu.page, MenuPage::Actions))
             .filter(|file| library.has_record(&file.path));
         let can_restore = record.is_some_and(|item| library.has_origin(&item.path));
+        // Only existing records can lose a tag. Named tags also accept
+        // unrecorded children, and create references for them.
+        let can_untag = matches!(menu.page, MenuPage::Tags)
+            && if batch {
+                let records: HashSet<_> = library.items.iter().map(|i| &i.path).collect();
+                self.selected.iter().all(|path| {
+                    records.contains(path)
+                        && tiles.get(path).is_none_or(|tile| {
+                            tile.children.iter().all(|i| records.contains(&i.path))
+                        })
+                })
+            } else {
+                menu.file
+                    .as_ref()
+                    .is_some_and(|i| library.has_record(&i.path))
+            };
         let html = menu
             .file
             .as_ref()
@@ -2202,7 +2260,7 @@ impl Files {
             45.
         } else {
             match menu.page {
-                MenuPage::Tags => (self.tags.len() + 1) as f32 * 28. + 18.,
+                MenuPage::Tags => (self.tags.len() + usize::from(can_untag)) as f32 * 28. + 18.,
                 MenuPage::FileColors => (FILE_COLORS.len() + 1) as f32 * 27. + 18.,
                 MenuPage::Actions => {
                     let extra = [html, can_tag, can_restore, record.is_some()];
@@ -2293,7 +2351,7 @@ impl Files {
                                         .tags
                                         .iter()
                                         .map(|t| t.name.as_str())
-                                        .chain(std::iter::once(""))
+                                        .chain(can_untag.then_some(""))
                                     {
                                         if row(
                                             ui,
@@ -2442,6 +2500,7 @@ impl Files {
                 );
                 if button(ui, rect(x - 136., y - 13., 50., 26.), &tr("打开"), false) {
                     self.action = Some(Action::Open(file.path.clone()));
+                    close |= file.is_dir;
                     #[cfg(windows)]
                     if look.media.is_some() {
                         close = true;
@@ -2490,18 +2549,10 @@ impl Files {
                 let inner = stage.shrink(12.);
                 #[cfg(windows)]
                 if !file.is_dir {
-                    let suffix = ext(&file.path);
-                    let movie = crate::library::VIDEOS
-                        .split_whitespace()
-                        .any(|e| e == suffix);
-                    if movie
-                        || crate::library::AUDIO
-                            .split_whitespace()
-                            .any(|e| e == suffix)
-                    {
+                    if let Some(kind) = crate::preview::media_kind(&ext(&file.path)) {
                         use crate::preview::media::{Cmd, Playback};
                         let media = look.media.get_or_insert_with(|| {
-                            Playback::start(ui.ctx(), file.path.clone(), movie)
+                            Playback::start(ui.ctx(), file.path.clone(), kind)
                         });
                         media.poll(ui.ctx());
                         let video_box = rect(
@@ -2562,6 +2613,7 @@ impl Files {
                 }
                 match self.cache.get(file, Some(look.page)) {
                     Some(Content::Picture(tex, n)) => {
+                        look.page = crate::preview::preview_page(look.page, *n);
                         if *n > 1 {
                             let base = inner.center_bottom() - vec2(0., 14.);
                             if button(ui, rect(base.x - 70., base.y - 12., 26., 24.), "‹", false)
@@ -2960,6 +3012,45 @@ mod tests {
     }
 
     #[test]
+    fn folding_a_selected_shortcut_never_expands_or_partially_keeps_the_batch() {
+        crate::library::tests::fixture(|dir| {
+            let items = ["a.lnk", "b.lnk", "c.lnk", "d.lnk"].map(|name| Item {
+                path: dir.join(name),
+                ..Default::default()
+            });
+            let mut files = Files {
+                sort: Some((0, false)),
+                ..Default::default()
+            };
+            files.set_dir(dir);
+            let [a, b, c, d] = items.each_ref().map(|i| &i.path);
+            assert!(files.groups.merge(a, std::slice::from_ref(b)));
+            // Cover both the tile's representative and the hidden member.
+            for member in [a, b] {
+                files.mode = Mode::List;
+                panel_key(&mut files, &items, false, true, Key::F9);
+                files.selected.extend([member.clone(), c.clone()]);
+                panel_key(&mut files, &items, false, true, Key::F9);
+                assert_eq!(files.selected.len(), 2);
+                files.mode = Mode::Small;
+                panel_key(&mut files, &items, false, true, Key::F9);
+                assert!(files.selected.is_empty());
+            }
+            panel_key(&mut files, &items, false, true, Key::ArrowDown);
+            assert!(files.selected.contains(a));
+            files.mode = Mode::Large;
+            panel_key(&mut files, &items, false, true, Key::F9);
+            assert!(
+                files.selected.contains(a),
+                "same members should stay selected"
+            );
+            assert!(files.groups.merge(a, std::slice::from_ref(d)));
+            panel_key(&mut files, &items, false, true, Key::F9);
+            assert!(files.selected.is_empty(), "tile gained a new member");
+        });
+    }
+
+    #[test]
     fn mixed_group_selection_cannot_delete_only_some_shortcuts() {
         crate::library::tests::fixture(|dir| {
             let items = ["a.lnk", "b.lnk", "c.lnk", "d.lnk"].map(|name| Item {
@@ -3127,6 +3218,98 @@ mod tests {
             }]);
         }
         files.action.take()
+    }
+
+    #[test]
+    fn opening_a_folder_closes_quick_look_before_navigation() {
+        let folder = Item {
+            path: "folder".into(),
+            is_dir: true,
+            ..Default::default()
+        };
+        let mut files = Files::default();
+        files.preview(0, &[&folder]);
+        let ctx = panel_context();
+        let bounds = rect(0., 0., 960., 640.);
+        let pos = pos2(803., 56.);
+        let mut frame = |events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(bounds),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        files.overlay(ui, bounds);
+                    });
+                },
+            );
+        };
+        frame(vec![Event::PointerMoved(pos)]);
+        frame(vec![]);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert!(matches!(files.action, Some(Action::Open(path)) if path == folder.path));
+        assert!(files.look.is_none());
+    }
+
+    #[test]
+    fn untagged_is_only_offered_for_fully_recorded_targets() {
+        crate::library::tests::fixture(|dir| {
+            let mut lib = Library::load(&dir.join("cfg"), &dir.join("vault"));
+            let folder = dir.join("folder");
+            std::fs::create_dir(&folder).unwrap();
+            for name in ["a.lnk", "b.lnk", "c.lnk"] {
+                std::fs::write(folder.join(name), b"sample").unwrap();
+            }
+            let moved = lib.collect(&folder, None, false, false).unwrap();
+            let items = ["a.lnk", "b.lnk", "c.lnk"].map(|name| Item::from_path(&moved.join(name)));
+            let [a, b, c] = items.each_ref().map(|i| &i.path);
+            let mut files = Files {
+                tags: lib.tags.clone(),
+                ..Default::default()
+            };
+            files.set_dir(dir);
+            let click =
+                |lib: &Library, files: &mut Files, row: usize, tiles: &groups::Tiles<'_>| {
+                    click_menu(
+                        lib,
+                        false,
+                        files,
+                        &items[0],
+                        MenuPage::Tags,
+                        tiles,
+                        20. + row as f32 * 27.,
+                    )
+                };
+            let untagged = files.tags.len();
+            let single = groups::Tiles::new();
+            assert!(click(&lib, &mut files, untagged, &single).is_none());
+            assert!(matches!(click(&lib, &mut files, 0, &single),
+                Some(Action::Tag(paths, name)) if paths == [a.clone()] && !name.is_empty()));
+            let tag = lib.tags[0].name.clone();
+            lib.tag_reference(a, &tag).unwrap();
+            assert!(matches!(click(&lib, &mut files, untagged, &single),
+                Some(Action::Tag(paths, name)) if paths == [a.clone()] && name.is_empty()));
+            files.selected.extend([a.clone(), c.clone()]);
+            assert!(click(&lib, &mut files, untagged, &single).is_none());
+            lib.tag_reference(c, &tag).unwrap();
+            assert!(matches!(click(&lib, &mut files, untagged, &single),
+                Some(Action::Tag(paths, name)) if paths.len() == 2 && name.is_empty()));
+            assert!(files.groups.merge(a, std::slice::from_ref(b)));
+            let tiles = files.groups.fold(&mut items.iter().collect());
+            assert!(click(&lib, &mut files, untagged, &tiles).is_none());
+            lib.tag_reference(b, &tag).unwrap();
+            assert!(matches!(click(&lib, &mut files, untagged, &tiles),
+                Some(Action::Tag(paths, name)) if paths.len() == 3 && name.is_empty()));
+        });
     }
 
     #[test]

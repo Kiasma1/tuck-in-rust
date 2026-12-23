@@ -137,6 +137,17 @@ impl Portable {
     }
 }
 
+fn pause_import_watch(dir: &Path, prefs: &mut Prefs) -> Result<(), String> {
+    // The last saved setting can differ from the current in-memory switch.
+    let mut paused = prefs.clone();
+    paused.watch = false;
+    paused
+        .write(dir)
+        .map_err(|e| format!("无法安全暂停自动收纳，已取消导入。{e}"))?;
+    *prefs = paused;
+    Ok(())
+}
+
 fn apply_import(
     dir: &Path,
     lib: &mut Library,
@@ -150,11 +161,17 @@ fn apply_import(
     Portable::capture(prefs, lib)
         .create(&backup)
         .map_err(|e| format!("原配置备份失败，已取消导入。{e}"))?;
+    // Fail closed even if the process exits between the two atomic file writes.
+    pause_import_watch(dir, prefs)?;
     let mut after = lib.clone();
     after.merge_import_tags(data.tags);
     after.mappings = data.mappings;
-    after.save()?;
-    let result = data.prefs.write(dir);
+    after
+        .save()
+        .map_err(|e| format!("{e}。自动收纳已关闭。备份位于 {}", backup.display()))?;
+    let mut imported = data.prefs;
+    imported.watch = false;
+    let result = imported.write(dir);
     if let Err(err) = result {
         lib.save().map_err(|undo| {
             format!(
@@ -162,10 +179,10 @@ fn apply_import(
                 backup.display()
             )
         })?;
-        return Err(format!("导入失败，已恢复原设置。{err}"));
+        return Err(format!("导入失败，已恢复原规则，自动收纳已关闭。{err}"));
     }
     *lib = after;
-    *prefs = data.prefs;
+    *prefs = imported;
     Ok(backup)
 }
 
@@ -623,6 +640,71 @@ mod tests {
             assert!(!root.join("~$Draft").exists());
             lib.tag_reference(&file, "~$Draft").unwrap();
             assert_eq!(fs::read(file).unwrap(), b"keep");
+        });
+    }
+
+    #[test]
+    fn interrupted_import_always_restarts_with_automation_off() {
+        library::tests::fixture(|dir| {
+            let mut p = Prefs {
+                watch: true,
+                copy: false,
+                ..Default::default()
+            };
+            p.write(dir).unwrap();
+            let mut lib = Library::load(dir, &dir.join("vault"));
+            pause_import_watch(dir, &mut p).unwrap();
+            lib.mappings.push(dir.join("imported"));
+            lib.save().unwrap();
+            // Stop at the crash boundary, before final preference publication.
+            let restarted = Prefs::load(dir, |_| false).unwrap().unwrap();
+            assert!(!p.watch && !restarted.watch && !restarted.copy);
+            assert_eq!(Library::load(dir, &lib.root).mappings, lib.mappings);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cannot_import_new_rules_when_watch_pause_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+        library::tests::fixture(|dir| {
+            let mut lib = Library::load(dir, &dir.join("vault"));
+            lib.save().unwrap();
+            let mut p = Prefs {
+                watch: true,
+                ..Default::default()
+            };
+            p.write(dir).unwrap();
+            let mut data = Portable::capture(&p, &lib);
+            data.mappings.push(dir.join("new"));
+            let _lock = fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(dir.join("settings.json"))
+                .unwrap();
+            assert!(apply_import(dir, &mut lib, &mut p, data).is_err());
+            assert!(p.watch && lib.mappings.is_empty());
+            assert!(Library::load(dir, &lib.root).mappings.is_empty());
+        });
+    }
+
+    #[test]
+    fn tag_editor_and_export_agree_on_unicode_names() {
+        library::tests::fixture(|dir| {
+            let mut lib = Library::load(dir, &dir.join("vault"));
+            let tag = |s: &str| {
+                Some(Tag {
+                    name: s.into(),
+                    ..Default::default()
+                })
+            };
+            lib.set_tag(None, tag("École")).unwrap();
+            assert!(lib.set_tag(None, tag("école")).is_err());
+            let path = dir.join("saved.json");
+            Portable::capture(&Prefs::default(), &lib)
+                .create(&path)
+                .unwrap();
+            assert!(Portable::read(&path, &Prefs::default()).is_ok());
         });
     }
 

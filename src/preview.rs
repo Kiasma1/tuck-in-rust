@@ -17,6 +17,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender},
         Arc, Condvar, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 pub enum Content {
@@ -29,7 +30,9 @@ pub enum Content {
 enum Decoded {
     Pixels(ColorImage, u32),
     Ready(Content),
+    WebMiss,
 }
+const WEB_LIMIT: u64 = 4 << 20;
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
 enum Render {
     Card,
@@ -214,6 +217,7 @@ fn track_version(key: &Key) -> bool {
 fn load_preview(
     key: &Key,
     disk: Option<&DiskCache>,
+    lane: Lane,
     cancelled: &impl Fn() -> bool,
 ) -> (Option<Decoded>, Option<Stamp>, Option<Kind>) {
     let kind = thumbnail_kind(key);
@@ -232,9 +236,13 @@ fn load_preview(
     let data = cached.or_else(|| {
         let size = stamp.map_or(key.size, Stamp::size);
         if matches!(key.render, Render::Web | Render::WebZoom) {
-            (size <= 4 * 1024 * 1024)
-                .then(|| webpage(&key.path, true, cancelled))
-                .flatten()
+            if size > WEB_LIMIT {
+                None
+            } else if matches!(lane, Lane::Web) {
+                webpage(&key.path, true, cancelled)
+            } else {
+                Some(Decoded::WebMiss)
+            }
         } else {
             decode(key, size)
         }
@@ -254,6 +262,8 @@ pub struct Cache {
     results: Receiver<ResultMsg>,
     requests: HashMap<Key, Demand>,
     loaded: HashMap<Key, (u64, Content)>,
+    web_misses: HashSet<Key>,
+    web_retry: HashMap<Key, (Instant, Duration)>,
     keep: HashSet<Key>,
     stamps: HashMap<Key, Option<Stamp>>,
     monitor: Option<SourceMonitor>,
@@ -320,7 +330,7 @@ fn worker(lane: Lane, queue: Scheduler, out: SyncSender<ResultMsg>) {
             };
             let (mut data, stamp, persist) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    load_preview(&key, disk.as_deref(), &cancelled)
+                    load_preview(&key, disk.as_deref(), lane, &cancelled)
                 }))
                 .unwrap_or((Some(Decoded::Ready(Content::Other)), None, None));
             let pending_write = match (disk, stamp, persist, &data) {
@@ -379,6 +389,8 @@ impl Cache {
             results,
             requests: HashMap::new(),
             loaded: HashMap::new(),
+            web_misses: HashSet::new(),
+            web_retry: HashMap::new(),
             keep: HashSet::new(),
             stamps: HashMap::new(),
             monitor: None,
@@ -408,6 +420,8 @@ impl Cache {
     pub fn invalidate(&mut self) {
         self.revision += 1;
         self.loaded.clear();
+        self.web_misses.clear();
+        self.web_retry.clear();
         self.stamps.clear();
         self.requests.clear();
         self.keep.clear();
@@ -435,7 +449,8 @@ impl Cache {
         self.keep.clear();
         let mut current = HashSet::new();
         let mut admitted = [0; 3];
-        requests.retain(|(key, demand)| {
+        let now = Instant::now();
+        requests.retain_mut(|(key, demand)| {
             let bucket = key.render.bucket();
             if admitted[bucket] == self.limits[bucket] {
                 return false;
@@ -448,8 +463,33 @@ impl Cache {
             {
                 current.insert(key.clone());
             }
-            !self.loaded.contains_key(key)
+            // Keep the fallback visible until the replacement is ready.
+            if self.loaded.contains_key(key) {
+                let Some(&(deadline, _)) = self.web_retry.get(key) else {
+                    return false;
+                };
+                if demand.priority == Priority::Nearby {
+                    return false;
+                }
+                if deadline > now {
+                    ctx.request_repaint_after(deadline - now);
+                    return false;
+                }
+            }
+            // A disk hit must not wait behind an unrelated browser startup.
+            if matches!(demand.lane, Lane::Web)
+                && self.monitor.is_some()
+                && !self.web_misses.contains(key)
+            {
+                demand.lane = if demand.priority == Priority::QuickLook {
+                    Lane::QuickLook
+                } else {
+                    Lane::Image
+                };
+            }
+            true
         });
+        self.web_misses.retain(|key| self.keep.contains(key));
         // The active set may have shrunk after scrolling, zooming or closing
         // the drawer. Trim only unprotected entries down to the smaller limit.
         for bucket in 0..self.limits.len() {
@@ -489,6 +529,7 @@ impl Cache {
         for key in victims {
             self.loaded.remove(&key);
             self.stamps.remove(&key);
+            self.web_retry.remove(&key);
         }
     }
 
@@ -514,6 +555,7 @@ impl Cache {
                         self.stamps.retain(|candidate, version| {
                             if candidate.path == key.path && *version == old {
                                 self.loaded.remove(candidate);
+                                self.web_retry.remove(candidate);
                                 return false;
                             }
                             true
@@ -534,15 +576,35 @@ impl Cache {
             let Some(data) = data.filter(|_| accept && key.revision == self.revision) else {
                 continue;
             };
-            let bucket = key.render.bucket();
-            self.trim(bucket, self.limits[bucket] - 1);
             let content = match data {
+                Decoded::WebMiss => {
+                    self.web_misses.insert(key);
+                    ctx.request_repaint();
+                    continue;
+                }
                 Decoded::Pixels(p, n) => Content::Picture(
                     ctx.load_texture("file-preview", p, TextureOptions::LINEAR),
                     n,
                 ),
                 Decoded::Ready(c) => c,
             };
+            if matches!(key.render, Render::Web | Render::WebZoom) {
+                self.web_misses.remove(&key);
+                let previous = self.web_retry.remove(&key);
+                if matches!(content, Content::Other)
+                    && stamp.map_or(key.size, Stamp::size) <= WEB_LIMIT
+                {
+                    let delay = previous
+                        .map_or(Duration::from_secs(3), |(_, delay)| delay * 4)
+                        .min(Duration::from_secs(60));
+                    self.web_retry
+                        .insert(key.clone(), (Instant::now() + delay, delay));
+                }
+            }
+            if !self.loaded.contains_key(&key) {
+                let bucket = key.render.bucket();
+                self.trim(bucket, self.limits[bucket] - 1);
+            }
             self.clock += 1;
             if self.monitor.is_some() && track_version(&key) {
                 self.stamps.insert(key.clone(), stamp);
@@ -654,6 +716,33 @@ pub fn html(path: &Path) -> bool {
     matches!(ext(path).as_str(), "html" | "htm")
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaKind {
+    Video,
+    Audio,
+}
+
+#[cfg(windows)]
+pub(crate) fn media_kind(suffix: &str) -> Option<MediaKind> {
+    use crate::library::{AUDIO, VIDEOS};
+    [(VIDEOS, MediaKind::Video), (AUDIO, MediaKind::Audio)]
+        .into_iter()
+        .find_map(|(list, kind)| {
+            list.split_ascii_whitespace()
+                .any(|ext| ext.eq_ignore_ascii_case(suffix))
+                .then_some(kind)
+        })
+}
+
+#[cfg(windows)]
+fn shell_thumbnail(suffix: &str) -> bool {
+    matches!(
+        suffix,
+        "jpg" | "jpeg" | "png" | "heic" | "avif" | "doc" | "xls" | "ppt" | "svg"
+    ) || media_kind(suffix) == Some(MediaKind::Video)
+}
+
 fn browser() -> Option<PathBuf> {
     ["ProgramFiles", "ProgramFiles(x86)"]
         .into_iter()
@@ -693,20 +782,50 @@ fn webpage(path: &Path, big: bool, cancelled: &impl Fn() -> bool) -> Option<Deco
     let mut buf = Vec::new();
     File::open(path)
         .ok()?
-        .take(4194305)
+        .take(WEB_LIMIT + 1)
         .read_to_end(&mut buf)
         .ok()?;
-    if buf.len() > 4194304 {
+    if buf.len() as u64 > WEB_LIMIT {
         return None;
     }
-    let source = plain(&buf).replace('&', "&amp;").replace('"', "&quot;");
+    // A single pixel inside the sandbox distinguishes an empty document from
+    // Chromium's initial white compositor surface. Only modify the temporary copy.
+    let mut source = plain(&buf);
+    source.push_str(r#"<tuck-paint aria-hidden="true" style="all:initial!important;display:block!important;position:fixed!important;left:0!important;top:0!important;width:1px!important;height:1px!important;background:#0f97ad!important;z-index:2147483647!important"></tuck-paint>"#);
+    let source = source.replace('&', "&amp;").replace('"', "&quot;");
     let wrapper = format!(
         r#"<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-src 'self' about:; base-uri 'none'; form-action 'none'"><style>iframe{{border:none;position:fixed;inset:0;width:100%;height:100%;background:white}}</style><iframe sandbox="" srcdoc="{source}"></iframe>"#
     );
-    let start = std::time::Instant::now();
+    let start = Instant::now();
+    let mut attempts = 0;
     confirm_web_capture(cancelled, |retry| {
-        capture_web(&exe, &wrapper, big, start, retry, cancelled)
+        // Unpainted frames do not count towards blank confirmation. All shots
+        // share the same time budget, including the fresh profiles.
+        while attempts < 5 && !cancelled() {
+            attempts += 1;
+            let mut frame = capture_web(&exe, &wrapper, start, retry || attempts > 1, cancelled)?;
+            if painted_frame(&mut frame) {
+                return Some(raster_pixels(frame, big, 1));
+            }
+        }
+        None
     })
+}
+
+fn painted_frame(frame: &mut image::DynamicImage) -> bool {
+    use image::{GenericImage, GenericImageView};
+    if frame.width() < 2 || frame.height() == 0 {
+        return false;
+    }
+    if frame.get_pixel(0, 0).0 == [15, 151, 173, 255] {
+        // Remove the marker before scaling, blank detection, and disk caching.
+        frame.put_pixel(0, 0, frame.get_pixel(1, 0));
+        true
+    } else {
+        // CSS or malformed markup can hide the marker. Visible content is
+        // sufficient proof of paint, but a plain white surface never is.
+        frame.as_bytes().iter().any(|&byte| byte != 255)
+    }
 }
 
 // A blank first frame can precede the sandboxed iframe's first paint.
@@ -733,11 +852,10 @@ fn confirm_web_capture(
 fn capture_web(
     exe: &Path,
     wrapper: &str,
-    big: bool,
-    start: std::time::Instant,
+    start: Instant,
     retry: bool,
     cancelled: &impl Fn() -> bool,
-) -> Option<Decoded> {
+) -> Option<image::DynamicImage> {
     use std::{
         fs,
         os::windows::process::CommandExt,
@@ -773,6 +891,9 @@ fn capture_web(
                 "--no-default-browser-check",
                 "--hide-scrollbars",
                 "--window-size=960,600",
+                "--force-device-scale-factor=1",
+                "--force-color-profile=srgb",
+                "--disable-features=PaintHolding",
                 "--run-all-compositor-stages-before-draw",
                 if retry {
                     "--virtual-time-budget=1500"
@@ -821,7 +942,7 @@ fn capture_web(
             start.elapsed(),
             fs::metadata(&out).map(|f| f.len())
         );
-        raster(BufReader::new(File::open(out).ok()?), big, 1)
+        read_raster(BufReader::new(File::open(out).ok()?))
     })();
     if fs::canonicalize(&root).ok().as_ref() == Some(&real)
         && real.parent() == fs::canonicalize(&base).ok().as_deref()
@@ -929,25 +1050,7 @@ fn decode(key: &Key, size: u64) -> Option<Decoded> {
             }
         }
         #[cfg(windows)]
-        _ if app(path)
-            || matches!(
-                suffix.as_str(),
-                "mov"
-                    | "mkv"
-                    | "mp4"
-                    | "webm"
-                    | "avi"
-                    | "jpg"
-                    | "jpeg"
-                    | "png"
-                    | "heic"
-                    | "avif"
-                    | "doc"
-                    | "xls"
-                    | "ppt"
-                    | "svg"
-            ) =>
-        {
+        _ if shell_thumbnail(&suffix) || app(path) => {
             return native::shell(path, app(path), big).map(|p| Decoded::Pixels(p, 1));
         }
         _ => return None,
@@ -1020,26 +1123,33 @@ fn raster<R: std::io::BufRead + std::io::Seek>(
     big: bool,
     pages: u32,
 ) -> Option<Decoded> {
+    Some(raster_pixels(read_raster(stream)?, big, pages))
+}
+
+fn read_raster<R: std::io::BufRead + std::io::Seek>(stream: R) -> Option<image::DynamicImage> {
     let mut reader = image::ImageReader::new(stream).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(12288);
     limits.max_image_height = Some(12288);
     limits.max_alloc = Some(128 << 20);
     reader.limits(limits);
-    let img = reader.decode().ok()?;
+    reader.decode().ok()
+}
+
+fn raster_pixels(img: image::DynamicImage, big: bool, pages: u32) -> Decoded {
     let edge = if big { 1800 } else { 320 };
     let buf = if img.width().max(img.height()) > edge {
         img.thumbnail(edge, edge).to_rgba8()
     } else {
         img.into_rgba8()
     };
-    Some(Decoded::Pixels(
+    Decoded::Pixels(
         ColorImage::from_rgba_unmultiplied(
             [buf.width() as usize, buf.height() as usize],
             buf.as_raw(),
         ),
         pages,
-    ))
+    )
 }
 
 #[path = "preview_office.rs"]
@@ -1106,6 +1216,27 @@ fn xml_rows(xml: &str, table: &[String], names: bool, max_rows: usize) -> Vec<Ve
     let mut column = 0;
     while let Ok(e) = reader.read_event() {
         match e {
+            Event::Start(ref t) | Event::Empty(ref t)
+                if !names && t.local_name().as_ref() == b"row" =>
+            {
+                // The sheet omits blank rows. Never allocate up to an untrusted row number.
+                let index = t
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.as_ref() == b"r")
+                    .and_then(|a| std::str::from_utf8(&a.value).ok()?.parse::<usize>().ok())
+                    .and_then(|n| n.checked_sub(1))
+                    .unwrap_or(rows.len())
+                    .min(max_rows);
+                if index > rows.len() {
+                    rows.resize_with(index, Vec::new);
+                }
+                if matches!(e, Event::Empty(_)) && rows.len() < max_rows {
+                    rows.push(Vec::new());
+                }
+                column = 0;
+                read = false;
+            }
             Event::Start(ref t) | Event::Empty(ref t) if t.local_name().as_ref() == b"c" => {
                 shared = false;
                 val.clear();
@@ -1170,6 +1301,10 @@ fn xml_rows(xml: &str, table: &[String], names: bool, max_rows: usize) -> Vec<Ve
     rows
 }
 
+pub(super) fn preview_page(requested: u32, count: u32) -> u32 {
+    requested.min(count.saturating_sub(1))
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -1196,7 +1331,7 @@ mod native {
             .ok()?;
         let doc = PdfDocument::LoadFromFileAsync(&file).ok()?.join().ok()?;
         let count = doc.PageCount().ok()?;
-        let page = doc.GetPage(n).ok()?;
+        let page = doc.GetPage(preview_page(n, count)).ok()?;
         let size = page.Size().ok()?;
         let scale = if big { 1600.0 } else { 320.0 } / size.Width.max(size.Height).max(1.0);
         let opts = PdfPageRenderOptions::new().ok()?;
@@ -1405,7 +1540,8 @@ pub mod media {
         pub picture: Option<TextureHandle>,
     }
     impl Playback {
-        pub fn start(ctx: &Context, path: PathBuf, video: bool) -> Self {
+        pub fn start(ctx: &Context, path: PathBuf, kind: MediaKind) -> Self {
+            let video = kind == MediaKind::Video;
             let cmd = Arc::new(Commands::default());
             let rx = Arc::downgrade(&cmd);
             let (tx, frames) = mpsc::sync_channel(1);
@@ -1466,6 +1602,26 @@ pub mod media {
             let _ = self.0.Close();
         }
     }
+
+    // Audio may have moved even when the video reader rejected the seek.
+    // Never pair that new position with a stale frame from the old stream.
+    fn video_frame<T>(
+        stream: &mut Option<T>,
+        issue: &mut Option<VideoIssue>,
+        seek: Result<(), VideoIssue>,
+        decode: impl FnOnce(&mut T) -> Result<Option<ColorImage>, VideoIssue>,
+    ) -> Option<ColorImage> {
+        let video = stream.as_mut()?;
+        match seek.and_then(|()| decode(video)) {
+            Ok(frame) => frame,
+            Err(reason) => {
+                *stream = None;
+                *issue = Some(reason);
+                None
+            }
+        }
+    }
+
     fn play(
         ctx: &Context,
         path: &Path,
@@ -1489,6 +1645,7 @@ pub mod media {
             let cmd = commands.pop();
             drop(commands);
             let duration = session.NaturalDuration()?.Duration;
+            let mut seek = Ok(());
             match cmd {
                 None => (),
                 Some(Cmd::Toggle) => {
@@ -1498,7 +1655,7 @@ pub mod media {
                         if duration > 0 && session.Position()?.Duration >= duration - 100000 {
                             session.SetPosition(TimeSpan { Duration: 0 })?;
                             if let Some(v) = &mut stream {
-                                v.seek(0);
+                                seek = v.seek(0);
                             }
                         }
                         player.Play()?;
@@ -1508,24 +1665,14 @@ pub mod media {
                     let target = (duration as f64 * f as f64) as i64;
                     session.SetPosition(TimeSpan { Duration: target })?;
                     if let Some(v) = &mut stream {
-                        v.seek(target);
+                        seek = v.seek(target);
                     }
                 }
             }
             let playing = session.PlaybackState()? == MediaPlaybackState::Playing;
             let position = session.Position()?.Duration;
             let previous_issue = video_issue;
-            let image = match stream.as_mut().map(|v| v.frame(position)) {
-                Some(Err(reason)) => {
-                    // Audio and seeking remain usable even if the video decoder
-                    // has permanently failed. Stop requesting frames in that case.
-                    stream = None;
-                    video_issue = Some(reason);
-                    None
-                }
-                Some(Ok(frame)) => frame,
-                None => None,
-            };
+            let image = video_frame(&mut stream, &mut video_issue, seek, |v| v.frame(position));
             let next = (position / 300_000) * 2 + playing as i64;
             if duration == 0 {
                 idle += 1;
@@ -1585,16 +1732,16 @@ pub mod media {
                 })
             }
         }
-        fn seek(&mut self, t: i64) {
+        fn seek(&mut self, t: i64) -> Result<(), VideoIssue> {
             unsafe {
                 let mut v = PROPVARIANT::default();
                 let val = &mut *v.Anonymous.Anonymous;
                 val.vt = VT_I8;
                 val.Anonymous.hVal = t;
-                if self.reader.SetCurrentPosition(&GUID::zeroed(), &v).is_ok() {
-                    self.last = -1;
-                    self.done = false;
-                }
+                self.reader.SetCurrentPosition(&GUID::zeroed(), &v)?;
+                self.last = -1;
+                self.done = false;
+                Ok(())
             }
         }
         fn frame(&mut self, t: i64) -> Result<Option<ColorImage>, VideoIssue> {
@@ -1679,6 +1826,26 @@ pub mod media {
     }
 
     #[test]
+    fn failed_video_seek_disables_stale_frames_without_stopping_audio() {
+        let mut stream = Some(30);
+        let mut issue = None;
+        let frame = video_frame(&mut stream, &mut issue, Ok(()), |position| {
+            *position = 5;
+            Ok(None)
+        });
+        assert!(frame.is_none());
+        assert_eq!(stream, Some(5));
+        assert_eq!(issue, None);
+        let frame = video_frame(&mut stream, &mut issue, Err(VideoIssue::Decode), |_| {
+            panic!("a failed seek must discard the old video reader")
+        });
+        assert!(frame.is_none() && stream.is_none());
+        assert_eq!(issue, Some(VideoIssue::Decode));
+        assert!(video_frame(&mut stream, &mut issue, Ok(()), |_| panic!()).is_none());
+        assert_eq!(issue, Some(VideoIssue::Decode));
+    }
+
+    #[test]
     fn oversized_frames_offer_audio_instead_of_a_frozen_picture() {
         assert_eq!(frame_size(3840, 2160), Ok(()));
         assert_eq!(frame_size(4096, 2160), Ok(()));
@@ -1726,6 +1893,33 @@ pub mod media {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn video_thumbnails_and_players_follow_the_same_media_lists() {
+        for suffix in crate::library::VIDEOS
+            .split_ascii_whitespace()
+            .chain(["M4V", "fLv", "WmV"])
+        {
+            assert_eq!(media_kind(suffix), Some(MediaKind::Video), "{suffix}");
+            assert!(shell_thumbnail(suffix), "{suffix}");
+        }
+        for suffix in crate::library::AUDIO
+            .split_ascii_whitespace()
+            .chain(["Mp3"])
+        {
+            assert_eq!(media_kind(suffix), Some(MediaKind::Audio), "{suffix}");
+            assert!(!shell_thumbnail(suffix), "{suffix}");
+        }
+        for suffix in ["", "mp", "txt", "wmv.bak", "mp4x", "html"] {
+            assert_eq!(media_kind(suffix), None, "{suffix}");
+            assert!(!shell_thumbnail(suffix), "{suffix}");
+        }
+        for suffix in ["jpg", "doc", "heic", "svg"] {
+            assert_eq!(media_kind(suffix), None);
+            assert!(shell_thumbnail(suffix));
+        }
+    }
+
     // Time requests through the actual cache with isolated, generated files.
     #[test]
     #[ignore = "release timing including local browser startup"]
@@ -2025,6 +2219,20 @@ mod tests {
     }
 
     #[test]
+    fn two_unpainted_frames_cannot_confirm_a_blank_document() {
+        use image::{DynamicImage, GenericImage, Rgba, RgbaImage};
+        let mut frame = DynamicImage::ImageRgba8(RgbaImage::from_pixel(4, 4, Rgba([255; 4])));
+        for _ in 0..2 {
+            assert!(!painted_frame(&mut frame));
+        }
+        frame.put_pixel(0, 0, Rgba([15, 151, 173, 255]));
+        assert!(painted_frame(&mut frame));
+        assert!(frame.as_bytes().iter().all(|v| *v == 255));
+        frame.put_pixel(1, 1, Rgba([40, 160, 90, 255]));
+        assert!(painted_frame(&mut frame));
+    }
+
+    #[test]
     fn blank_first_frame_retries_once_and_cancellation_never_confirms_blank() {
         use egui::Color32;
         let screen = |color| Some(Decoded::Pixels(ColorImage::new([4, 4], color), 1));
@@ -2304,7 +2512,7 @@ mod tests {
             let disk = DiskCache::new(dir.join("preview-cache-v1"));
             let key = Cache::channel().0.key(&Item::from_path(&path), Render::Web);
             let started = std::time::Instant::now();
-            let (warm, _, write_to) = load_preview(&key, Some(&disk), &|| false);
+            let (warm, _, write_to) = load_preview(&key, Some(&disk), Lane::Web, &|| false);
             println!(
                 "web disk hit in {:.2} ms",
                 started.elapsed().as_secs_f64() * 1000.
@@ -2331,7 +2539,7 @@ mod tests {
             let cache_path = dir.join("preview-cache-v1");
             let disk = DiskCache::new(cache_path.clone());
             let started = std::time::Instant::now();
-            let (cold, stamp, write_to) = load_preview(&key, Some(&disk), &|| false);
+            let (cold, stamp, write_to) = load_preview(&key, Some(&disk), Lane::Web, &|| false);
             println!(
                 "web cold render in {:.2} ms",
                 started.elapsed().as_secs_f64() * 1000.
@@ -2355,7 +2563,7 @@ mod tests {
             let restarted = DiskCache::new(cache_path);
             write("640d11");
             let (updated, changed_stamp, write_to) =
-                load_preview(&key, Some(&restarted), &|| false);
+                load_preview(&key, Some(&restarted), Lane::Web, &|| false);
             assert_ne!(changed_stamp, stamp);
             assert_eq!(write_to, Some(Kind::Web));
             let Some(Decoded::Pixels(image, _)) = updated else {
@@ -2494,6 +2702,27 @@ mod tests {
     }
 
     #[test]
+    fn pdf_replacement_limits_requested_page_to_new_document() {
+        assert_eq!(preview_page(2, 1), 0);
+        assert_eq!(preview_page(4, 3), 2);
+        assert_eq!(preview_page(1, 4), 1);
+        assert_eq!(preview_page(u32::MAX, 0), 0);
+    }
+
+    #[test]
+    fn omitted_excel_rows_preserve_positions_within_preview_limit() {
+        let sheet = r#"<row r="1"><c><v>a</v></c></row><row r="3"><c><v>b</v></c></row>
+            <row r="4"/><row><c><v>c</v></c></row><row r="1048576"><c><v>d</v></c></row>"#;
+        let rows = xml_rows(sheet, &[], false, 6);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0], ["a"]);
+        assert!(rows[1].is_empty() && rows[3].is_empty() && rows[5].is_empty());
+        assert_eq!(rows[2], ["b"]);
+        assert_eq!(rows[4], ["c"]);
+        assert_eq!(xml_rows(sheet, &[], false, 2).len(), 2);
+    }
+
+    #[test]
     fn spreadsheet_gaps() {
         let rows = xml_rows(
             r#"<row><c r="A1" t="s"><v>0</v></c><c r="C1"><v>5</v></c></row>"#,
@@ -2539,5 +2768,202 @@ mod tests {
         assert!(matches!(ppt,Some(Content::Text(s)) if s.contains("第一页")));
         assert!(matches!(sheet,Some(Content::Sheet(v)) if v[0]==["表格","3"]));
         assert!(matches!(listing,Some(Content::Text(s)) if s.lines().count()==4));
+    }
+
+    #[test]
+    #[ignore = "release scrolling benchmark, needs Chrome or Edge on a local drive"]
+    fn bench_preview_scroll() {
+        fn scroll(root: &Path, items: &[Item], page: usize, kind: Kind, expected: usize) {
+            let disk = DiskCache::new(root.into());
+            let hits = items
+                .iter()
+                .filter(|item| {
+                    disk.load(&item.path, kind, Stamp::read(&item.path).unwrap())
+                        .is_some()
+                })
+                .count();
+            assert_eq!(hits, expected, "wrong starting cache population");
+            let ctx = Context::default();
+            let mut cache = Cache::default();
+            cache.use_disk(root.into());
+            let weak = Arc::downgrade(cache.scheduler.0.lock().unwrap().disk.as_ref().unwrap());
+            let mut hot = Duration::ZERO;
+            let start = Instant::now();
+            for screen in items.chunks(page) {
+                // Every web screen starts with one cold file, followed by hits.
+                let since = Instant::now();
+                let mut hits_done = false;
+                loop {
+                    cache.poll(&ctx);
+                    let mut cold_ready = true;
+                    let mut hot_ready = true;
+                    for (i, item) in screen.iter().enumerate() {
+                        match cache.get(item, None) {
+                            Some(Content::Picture(..)) => {}
+                            Some(_) => panic!("no thumbnail for {}", item.path.display()),
+                            None if hits == 0 || kind == Kind::Web && i == 0 => cold_ready = false,
+                            None => hot_ready = false,
+                        }
+                    }
+                    cache.finish_frame(&ctx);
+                    drop(ctx.tex_manager().write().take_delta());
+                    if hot_ready && !hits_done && hits != 0 {
+                        hot += since.elapsed();
+                        hits_done = true;
+                    }
+                    if cold_ready && hot_ready {
+                        break;
+                    }
+                    assert!(since.elapsed() < Duration::from_secs(25), "screen timeout");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            println!("{kind:?} files={} page={page} initial_hits={hits} cached_per_screen_sum_us={} all_us={}", items.len(), hot.as_micros(), start.elapsed().as_micros());
+            // Disk writes finish after the UI receives its last result.
+            drop(cache);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while weak.strong_count() != 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        crate::library::tests::fixture(|dir| {
+            let mut jpeg = Vec::new();
+            let photo = image::RgbImage::from_fn(640, 360, |x, y| {
+                image::Rgb([x as u8, y as u8, (x + y) as u8])
+            });
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                .encode_image(&photo)
+                .unwrap();
+            let files = |count, ext, bytes: &[u8]| -> Vec<_> {
+                (0..count)
+                    .map(|i| {
+                        let path = dir.join(format!("{i}.{ext}"));
+                        std::fs::write(&path, bytes).unwrap();
+                        Item::from_path(&path)
+                    })
+                    .collect()
+            };
+            let photos = files(500, "jpg", &jpeg);
+            for n in [100, 500] {
+                let root = dir.join(format!("photos-{n}"));
+                scroll(&root, &photos[..n], 25, Kind::Photo, 0);
+                scroll(&root, &photos[..n], 25, Kind::Photo, n);
+            }
+            let html = files(30, "html", b"<body style='background:#187450'>Example");
+            let root = dir.join("web");
+            let disk = DiskCache::new(root.clone());
+            // All pages have the same bytes. Seed each hit with one real render.
+            let frame = webpage(&html[0].path, true, &|| false).unwrap();
+            for (i, item) in html.iter().enumerate() {
+                if i % 10 != 0 {
+                    disk.store(
+                        &item.path,
+                        Kind::Web,
+                        Stamp::read(&item.path).unwrap(),
+                        &frame,
+                    );
+                }
+            }
+            scroll(&root, &html, 10, Kind::Web, 27);
+        });
+    }
+
+    #[test]
+    fn web_retries_transient_errors_only_while_visible_and_preserves_fallback() {
+        let ctx = Context::default();
+        let (mut cache, tx) = Cache::channel();
+        let mut items = synthetic_web_items();
+        items[0].size = WEB_LIMIT + 1;
+        for (item, result) in items.iter().zip([Content::Other, Content::BlankWeb]) {
+            cache.get(item, None);
+            cache.finish_frame(&ctx);
+            tx.send((
+                cache.key(item, Render::Web),
+                Some(Decoded::Ready(result)),
+                None,
+            ))
+            .unwrap();
+            cache.poll(&ctx);
+        }
+        assert!(cache.web_retry.is_empty(), "oversize or confirmed blank");
+        let item = &items[2];
+        let key = cache.key(item, Render::Web);
+        cache.get(item, None);
+        cache.finish_frame(&ctx);
+        for seconds in [3, 12, 48, 60, 60] {
+            tx.send((key.clone(), Some(Decoded::Ready(Content::Other)), None))
+                .unwrap();
+            cache.poll(&ctx);
+            assert_eq!(cache.web_retry[&key].1.as_secs(), seconds);
+            cache.get(item, None);
+            cache.finish_frame(&ctx);
+            assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+            cache.web_retry.get_mut(&key).unwrap().0 = Instant::now();
+            cache.request(item, None, Priority::Nearby);
+            cache.finish_frame(&ctx);
+            assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+            cache.get(item, Some(0));
+            cache.finish_frame(&ctx);
+            assert!(cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+            assert!(matches!(cache.loaded[&key].1, Content::Other));
+        }
+        let image = ColorImage::new([16, 16], egui::Color32::BLUE);
+        tx.send((key, Some(Decoded::Pixels(image, 1)), None))
+            .unwrap();
+        cache.poll(&ctx);
+        assert!(cache.web_retry.is_empty());
+        assert!(matches!(cache.get(item, None), Some(Content::Picture(..))));
+    }
+
+    #[test]
+    fn web_disk_hits_bypass_a_stalled_browser_and_misses_can_be_cancelled() {
+        crate::library::tests::fixture(|dir| {
+            let ctx = Context::default();
+            let (mut cache, tx) = Cache::channel();
+            let root = dir.join("cache");
+            cache.use_disk(root.clone());
+            let disk = DiskCache::new(root);
+            let [cold, card, zoom] = ["a", "b", "c"].map(|name| {
+                let path = dir.join(format!("{name}.html"));
+                std::fs::write(&path, "<p>Example</p>").unwrap();
+                Item::from_path(&path)
+            });
+            let pixels = Decoded::Pixels(ColorImage::new([960, 600], egui::Color32::GREEN), 1);
+            for item in [&card, &zoom] {
+                disk.store(
+                    &item.path,
+                    Kind::Web,
+                    Stamp::read(&item.path).unwrap(),
+                    &pixels,
+                );
+            }
+            // Deliberately leave the browser queue without a worker.
+            for lane in [Lane::Image, Lane::QuickLook] {
+                worker(lane, cache.scheduler.clone(), tx.clone());
+            }
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                cache.poll(&ctx);
+                cache.get(&cold, None);
+                let ready = matches!(cache.get(&card, None), Some(Content::Picture(..)));
+                let full = matches!(cache.get(&zoom, Some(0)), Some(Content::Picture(t, _)) if t.size() == [960,600]);
+                cache.finish_frame(&ctx);
+                if ready && full && !cache.web_misses.is_empty() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "cached web previews blocked");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let key = cache.key(&cold, Render::Web);
+            {
+                let state = cache.scheduler.0.lock().unwrap();
+                let queue = &state.queues[Lane::Web as usize];
+                assert!(queue.len() == 1 && queue.front() == Some(&key));
+            }
+            cache.finish_frame(&ctx);
+            assert!(cache.web_misses.is_empty());
+            assert!(cache.scheduler.0.lock().unwrap().wanted.is_empty());
+        });
     }
 }

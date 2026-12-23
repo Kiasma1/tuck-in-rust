@@ -222,16 +222,17 @@ impl Batch {
             let mut signature = row.stamp.clone();
             let result = match &row.outcome {
                 Outcome::Moved(p) | Outcome::RestoreFailed(p, _) => {
-                    if signature.is_none() || FileIdentity::read(p) != signature {
+                    if let Some(original) = signature
+                        .as_ref()
+                        .filter(|s| FileIdentity::read(p).as_ref() == Some(*s))
+                    {
+                        lib.restore_checked(p, original)
+                            .unwrap_or_else(|e| Outcome::RestoreFailed(p.clone(), e))
+                    } else {
                         Outcome::RestoreFailed(
                             p.clone(),
                             "收纳文件已变化或无法访问，请核对后单独还原".into(),
                         )
-                    } else {
-                        match lib.restore(p) {
-                            Ok(dest) => Outcome::Restored(dest),
-                            Err(e) => Outcome::RestoreFailed(p.clone(), e),
-                        }
                     }
                 }
                 Outcome::Pending | Outcome::Failed(_) => {

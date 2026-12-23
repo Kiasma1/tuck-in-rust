@@ -213,12 +213,12 @@ impl App {
             .set_title(t("setLinkedLabel"))
             .pick_folder()
         {
-            if !self.library.mappings.contains(&path) {
-                self.library.mappings.push(path);
-                self.search.invalidate();
-                self.persist();
-            } else {
-                self.notify("该文件夹已经映射")
+            match self.library.add_mapping(path) {
+                Ok(()) => {
+                    self.search.invalidate();
+                    self.refresh();
+                }
+                Err(e) => self.notify(e),
             }
         }
         self.grace = Instant::now() + Duration::from_secs(1);
@@ -969,14 +969,14 @@ impl App {
             Root => self.change_root(),
             Open => self.open_root(),
             Map => self.map_folder(),
-            Unmap(i) => {
-                if i < self.library.mappings.len() {
-                    self.library.mappings.remove(i);
+            Unmap(i) => match self.library.remove_mapping(i) {
+                Ok(()) => {
                     self.search.invalidate();
                     self.close_panel();
-                    self.persist()
+                    self.refresh()
                 }
-            }
+                Err(e) => self.notify(e),
+            },
             Tag(i) => self.edit(Some(i)),
             ScanTags => self.preview_tags(),
             Test => self.calendar.test_reminder(),

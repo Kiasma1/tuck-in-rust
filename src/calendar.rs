@@ -211,9 +211,9 @@ impl Calendar {
         }
     }
 
-    fn save(&mut self) {
+    fn save(&mut self) -> bool {
         if self.read_only || self.demo_mode {
-            return;
+            return self.demo_mode;
         }
         self.error = crate::library::atomic_write(&self.file, |out| {
             Ok(serde_json::to_writer_pretty(out, &self.todos)?)
@@ -221,7 +221,47 @@ impl Calendar {
         .err()
         .map(|e| format!("日历未保存：{e}"))
         .unwrap_or_default();
-        self.last_check = None;
+        self.error.is_empty()
+    }
+
+    // Only commit an edit to the running calendar once its atomic write succeeded.
+    fn edit(&mut self, change: impl FnOnce(&mut Self)) -> bool {
+        let before = self.todos.clone();
+        change(self);
+        if self.save() {
+            true
+        } else {
+            self.todos = before;
+            false
+        }
+    }
+
+    fn add_draft(&mut self, time: String) {
+        if self.edit(|cal| cal.add(cal.selected.key.clone(), cal.draft.trim().to_owned(), time)) {
+            self.draft.clear();
+            self.time.clear();
+        }
+    }
+
+    fn respond(&mut self, id: u64, now: NaiveDateTime, done: bool, snooze: bool) -> bool {
+        if id != 0
+            && !self.edit(|cal| {
+                if let Some(t) = cal.todos.iter_mut().find(|t| t.id == id) {
+                    t.notified = true;
+                    if done {
+                        t.done = true;
+                    }
+                    if snooze {
+                        t.snooze(now);
+                    }
+                }
+            })
+        {
+            return false;
+        }
+        self.queue.retain(|t| t.id != id);
+        self.shown = None;
+        true
     }
 
     pub fn today_pending(&self) -> usize {
@@ -290,10 +330,21 @@ impl Calendar {
     fn enqueue_due(&mut self, now: NaiveDateTime) {
         let date = now.date().to_string();
         let time = now.format("%H:%M").to_string();
+        let start = self.last_check.map(|last| last.date().to_string());
+        let first = self.queue.len();
         for todo in &self.todos {
-            if todo.due(&date, &time) && !self.queue.iter().any(|q| q.id == todo.id) {
+            // Cover all intervening days in one pass. A fresh launch has no start date.
+            let missed = start
+                .as_ref()
+                .is_some_and(|s| &todo.date >= s && todo.date < date)
+                && todo.due(&todo.date, "23:59");
+            if (missed || todo.due(&date, &time)) && !self.queue.iter().any(|q| q.id == todo.id) {
                 self.queue.push_back(todo.clone());
             }
+        }
+        if self.queue.len() > first + 1 {
+            self.queue.make_contiguous()[first..]
+                .sort_by(|a, b| (&a.date, &a.remind_time).cmp(&(&b.date, &b.remind_time)));
         }
     }
 
@@ -862,24 +913,19 @@ impl Calendar {
             return;
         }
         if let Some((id, delete)) = action {
-            self.queue.retain(|t| t.id != id);
-            if delete {
-                self.todos.retain(|t| t.id != id);
-            } else if let Some(t) = self.todos.iter_mut().find(|t| t.id == id) {
-                t.done = !t.done;
+            if self.edit(|cal| {
+                if delete {
+                    cal.todos.retain(|t| t.id != id);
+                } else if let Some(t) = cal.todos.iter_mut().find(|t| t.id == id) {
+                    t.done = !t.done;
+                }
+            }) {
+                self.queue.retain(|t| t.id != id);
             }
-            self.save();
         }
         if (enter || add.clicked()) && !self.draft.trim().is_empty() {
             if let Some(time) = parse_time(&self.time) {
-                self.add(
-                    self.selected.key.clone(),
-                    self.draft.trim().to_owned(),
-                    time,
-                );
-                self.draft.clear();
-                self.time.clear();
-                self.save();
+                self.add_draft(time);
                 edit.request_focus();
             } else {
                 self.error = "请使用 24 小时制 HH:MM".into();
@@ -892,11 +938,6 @@ impl Calendar {
         if self.last_check.is_none_or(|last| {
             now < last || now - last >= TimeDelta::seconds(10) || last.date() != now.date()
         }) {
-            // A native file dialog can block every frame across midnight. Finish
-            // the last observed day without replaying old tasks on startup.
-            if let Some(last) = self.last_check.filter(|last| last.date() < now.date()) {
-                self.enqueue_due(last.date().and_hms_opt(23, 59, 59).unwrap());
-            }
             self.enqueue_due(now);
             self.last_check = Some(now);
         }
@@ -1005,6 +1046,17 @@ impl Calendar {
         ui.interact(body, ui.id().with("alert-body"), Sense::hover())
             .on_hover_text(&todo.text);
         left_text(ui.painter(), pos2(x, y + 76.), &todo.date, 11., false, 135);
+        if self.error.starts_with("日历未保存") {
+            let label = ui.painter().text(
+                pos2(x + 338., y + 76.),
+                Align2::RIGHT_CENTER,
+                "未保存，请重试",
+                font(11., true),
+                C::LIGHT_RED,
+            );
+            ui.interact(label, ui.id().with("alert-error"), Sense::hover())
+                .on_hover_text(&self.error);
+        }
         let done = hit(ui, box_at(x, y + 94., 88., 28.), "complete");
         panel(
             ui,
@@ -1036,17 +1088,8 @@ impl Calendar {
         )
         .clicked();
         if done.clicked() || snooze.clicked() || open || dismiss.clicked() {
-            self.queue.pop_front();
-            self.shown = None;
-            if let Some(t) = self.todos.iter_mut().find(|t| t.id == todo.id) {
-                t.notified = true;
-                if done.clicked() {
-                    t.done = true;
-                }
-                if snooze.clicked() {
-                    t.snooze(now);
-                }
-                self.save();
+            if !self.respond(todo.id, now, done.clicked(), snooze.clicked()) {
+                return Some((area, false));
             }
             if open {
                 if let Ok(date) = todo.date.parse() {
@@ -1303,6 +1346,71 @@ mod tests {
             assert_eq!(cal.queue.len(), 1);
         });
     }
+    #[cfg(windows)]
+    #[test]
+    fn locked_calendar_keeps_draft_and_reminder_until_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        crate::library::tests::fixture(|dir| {
+            let mut cal = Calendar::load(dir);
+            cal.add("2027-01-02".into(), "Sat".into(), "10:00".into());
+            assert!(cal.save());
+            let now = "2027-01-02T10:01:00".parse().unwrap();
+            let id = cal.poll_reminder(now, false).unwrap().id;
+            let lock = fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(&cal.file)
+                .unwrap();
+            cal.draft = "New".into();
+            cal.time = "12:00".into();
+            cal.add_draft(cal.time.clone());
+            assert!(!cal.error.is_empty());
+            assert_eq!(cal.draft, "New");
+            assert_eq!(cal.todos.len(), 1);
+            for (done, snooze) in [(true, false), (false, true), (false, false)] {
+                assert!(!cal.respond(id, now, done, snooze));
+                assert_eq!(cal.queue.front().unwrap().id, id);
+                assert!(!cal.todos[0].done && !cal.todos[0].notified);
+                assert_eq!(cal.todos[0].remind_time, "10:00");
+            }
+            drop(lock);
+            assert!(cal.respond(id, now, false, true));
+            cal.add_draft(cal.time.clone());
+            assert!(cal.queue.is_empty() && cal.draft.is_empty() && cal.error.is_empty());
+            let saved = Calendar::load(dir);
+            assert_eq!(saved.todos[0].remind_time, "10:11");
+            assert_eq!(saved.todos[1].text, "New");
+        });
+    }
+
+    #[test]
+    fn sleep_across_several_days_queues_missed_reminders_in_order_once() {
+        crate::library::tests::fixture(|dir| {
+            let mut c = Calendar::load(dir);
+            for (date, text) in [
+                ("2027-01-03", "Sun"),
+                ("2027-01-02", "Sat"),
+                ("2026-12-31", "old"),
+                ("2027-01-04", "future"),
+            ] {
+                c.add(date.into(), text.into(), "10:00".into());
+            }
+            assert!(c
+                .poll_reminder("2027-01-01T22:00:00".parse().unwrap(), false)
+                .is_none());
+            let now = "2027-01-03T11:00:00".parse().unwrap();
+            assert!(c.poll_reminder(now, true).is_none());
+            assert_eq!(
+                c.poll_reminder(now + TimeDelta::seconds(15), false)
+                    .unwrap()
+                    .text,
+                "Sat"
+            );
+            assert_eq!(c.queue.len(), 2);
+            assert_eq!(c.queue[1].text, "Sun");
+        });
+    }
+
     #[test]
     fn reminders_queue_once_behind_a_dialog_across_midnight() {
         crate::library::tests::fixture(|dir| {

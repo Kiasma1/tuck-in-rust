@@ -252,6 +252,8 @@ struct App {
     pass: bool,
     icons: Icons,
     library: Library,
+    tag_counts: Option<HashMap<String, usize>>,
+    metadata: runtime::MetadataRefresh,
     directory: Option<(PathBuf, DirectoryReader)>,
     listed: Option<PathBuf>,
     search: search::Search,
@@ -356,7 +358,7 @@ fn main() -> eframe::Result {
     };
     let mut library = Library::load(&dir, &root);
     match library
-        .review_interrupted(|message| confirm_warning("Tuck In · 核对中断的收纳", &message))
+        .review_interrupted(|message| confirm_warning("Tuck In · 核对中断的传输", &message))
     {
         Ok(true) => {}
         Ok(false) => return Ok(()),
@@ -457,6 +459,8 @@ fn main() -> eframe::Result {
                 pass: true,
                 icons: Icons::new(ctx),
                 library,
+                tag_counts: None,
+                metadata: runtime::MetadataRefresh::default(),
                 directory: None,
                 listed: None,
                 search: search::Search::new(&dir),
@@ -641,13 +645,8 @@ impl App {
     fn notify(&mut self, s: impl ToString) {
         self.info = Some((s.to_string(), Instant::now()));
     }
-    fn persist(&mut self) {
-        if let Err(e) = self.library.save() {
-            self.notify(e)
-        }
-        self.refresh();
-    }
     fn close_panel(&mut self) {
+        self.tag_counts = None;
         self.view = View::None;
         self.query.clear();
         self.path.clear();
@@ -706,6 +705,7 @@ impl App {
         })
     }
     fn refresh(&mut self) {
+        self.tag_counts = None;
         if let Some(path) = self.folder().cloned() {
             if self.listed.as_ref() != Some(&path) {
                 self.items.clear();

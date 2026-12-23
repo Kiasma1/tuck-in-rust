@@ -616,6 +616,14 @@ impl Search {
         self.state = ScanState::Dirty;
         self.previous.take();
     }
+    pub(super) fn refresh_cached(&mut self, stats: &crate::runtime::FileStats) -> bool {
+        let items = &mut self.previous.get_mut().items;
+        let before = items.len();
+        items.retain(|item| !matches!(stats.get(&item.path),Some(Err(e)) if e.kind()==io::ErrorKind::NotFound));
+        let updated = crate::runtime::update_metadata(items, stats);
+        updated || before != items.len()
+    }
+
     pub fn query(&self, q: &str, filter: &str) -> Vec<Item> {
         if q.trim().is_empty() {
             return vec![];
@@ -714,6 +722,29 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(15));
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn cached_search_drops_external_renames_but_survives_transient_errors() {
+        crate::library::tests::fixture(|dir| {
+            let mut s = Search::new(dir);
+            let root = dir.join("samples");
+            fs::create_dir(&root).unwrap();
+            let old = root.join("report.pdf");
+            fs::write(&old, b"ok").unwrap();
+            s.start(vec![root.clone()], vec![]);
+            finish(&mut s);
+            assert_eq!(s.query("report", "").len(), 1);
+            assert!(!s.refresh_cached(
+                &[(old.clone(), Err(io::ErrorKind::PermissionDenied.into()))].into()
+            ));
+            fs::write(&old, b"changed").unwrap();
+            assert!(s.refresh_cached(&[(old.clone(), old.metadata())].into()));
+            assert_eq!(s.query("report", "")[0].size, 7);
+            fs::rename(&old, root.join("other.pdf")).unwrap();
+            assert!(s.refresh_cached(&[(old.clone(), old.metadata())].into()));
+            assert!(s.query("report", "").is_empty());
+        });
     }
 
     #[test]

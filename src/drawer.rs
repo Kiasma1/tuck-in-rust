@@ -1,5 +1,18 @@
 use super::*;
 use chrono::{Datelike, Local};
+
+fn count_tags(items: &[Item]) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for item in items {
+        if let Some(n) = counts.get_mut(&item.tag) {
+            *n += 1;
+        } else {
+            counts.insert(item.tag.clone(), 1);
+        }
+    }
+    counts
+}
+
 impl App {
     pub fn drawer(&mut self, ui: &mut Ui, r: Rect, pointer: Pos2) {
         let top = self.prefs.edge == 2;
@@ -150,22 +163,17 @@ impl App {
         self.drop_tag = None;
         self.drop_folder = None;
 
+        let counts = self
+            .tag_counts
+            .get_or_insert_with(|| count_tags(&self.library.items));
+        let count = |name: &str| counts.get(name).copied().unwrap_or_default().to_string();
         let mut rows = vec![
             (
                 View::All,
                 t("allFiles"),
                 self.library.items.len().to_string(),
             ),
-            (
-                View::Untagged,
-                t("untagged"),
-                self.library
-                    .items
-                    .iter()
-                    .filter(|i| i.tag.is_empty())
-                    .count()
-                    .to_string(),
-            ),
+            (View::Untagged, t("untagged"), count("")),
         ];
         if self.prefs.calendar {
             let date = Local::now();
@@ -182,16 +190,7 @@ impl App {
         }
         let cut = rows.len();
         for (idx, tag) in self.library.tags.iter().enumerate() {
-            rows.push((
-                View::Tag(idx),
-                tr(&tag.name),
-                self.library
-                    .items
-                    .iter()
-                    .filter(|i| i.tag == tag.name)
-                    .count()
-                    .to_string(),
-            ))
+            rows.push((View::Tag(idx), tr(&tag.name), count(&tag.name)))
         }
         let cut2 = rows.len();
 
@@ -383,10 +382,13 @@ impl App {
                         if hovered && ui.input(|i| i.pointer.any_released()) {
                             if let Some(a) = self.drag_tag.take() {
                                 if a != *k && a < self.library.tags.len() {
-                                    let tag = self.library.tags.remove(a);
-                                    self.library.tags.insert(*k, tag);
-                                    self.view = view.clone();
-                                    self.persist();
+                                    match self.library.reorder_tag(a, *k) {
+                                        Ok(()) => {
+                                            self.view = view.clone();
+                                            self.refresh();
+                                        }
+                                        Err(e) => self.notify(e),
+                                    }
                                 }
                             }
                         }
@@ -610,6 +612,87 @@ impl App {
                     self.add_files(None)
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    fn samples(n: usize, tags: usize) -> Vec<Item> {
+        (0..n)
+            .map(|i| Item {
+                tag: if i % 13 == 0 {
+                    String::new()
+                } else {
+                    format!("资料{}", i % tags)
+                },
+                ..Item::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn counts_follow_reclassification_and_removal_including_untagged() {
+        let mut items = samples(300, 8);
+        for step in 0..3 {
+            if step == 1 {
+                items[2].tag.clear();
+                items[4].tag = "新标签".into();
+            }
+            if step == 2 {
+                items.truncate(10);
+            }
+            let counts = count_tags(&items);
+            assert_eq!(counts.values().sum::<usize>(), items.len());
+            for (name, n) in counts {
+                assert_eq!(n, items.iter().filter(|i| i.tag == name).count());
+            }
+        }
+        assert!(count_tags(&[]).is_empty());
+    }
+
+    #[test]
+    #[ignore = "generated tag count benchmark"]
+    fn bench_drawer_counts() {
+        use std::hint::black_box;
+        for (n, tags) in [(300, 8), (1000, 50), (5000, 100)] {
+            let items = samples(n, tags);
+            let names: Vec<_> = (0..tags)
+                .map(|i| format!("资料{i}"))
+                .chain(std::iter::once(String::new()))
+                .collect();
+            let old = || {
+                names
+                    .iter()
+                    .map(|s| items.iter().filter(|i| i.tag == *s).count())
+                    .collect::<Vec<_>>()
+            };
+            let read = |counts: &HashMap<String, usize>| {
+                names
+                    .iter()
+                    .map(|s| counts.get(s).copied().unwrap_or(0))
+                    .collect::<Vec<_>>()
+            };
+            let cached = count_tags(&items);
+            assert_eq!(old(), read(&cached));
+            let measure = |f: &dyn Fn() -> Vec<usize>| {
+                let mut ns = [0; 31];
+                for n in &mut ns {
+                    let start = Instant::now();
+                    black_box(f());
+                    *n = start.elapsed().as_nanos();
+                }
+                ns.sort_unstable();
+                ns[15]
+            };
+            println!(
+                "{n} items, {tags} tags + untagged. old_ns={} one_pass_ns={} cached_ns={}",
+                measure(&old),
+                measure(&|| read(&count_tags(&items))),
+                measure(&|| read(&cached))
+            );
         }
     }
 }
