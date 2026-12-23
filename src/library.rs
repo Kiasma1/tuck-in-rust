@@ -1,0 +1,1888 @@
+//! Metadata lives outside the vault. Only explicit transfers touch user files.
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::{self, File, Metadata},
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::UNIX_EPOCH,
+};
+
+pub(crate) const IMAGES: &str = "png jpg jpeg webp gif bmp svg ico tif tiff avif heic";
+pub(crate) const VIDEOS: &str = "mp4 mov mkv avi webm m4v flv wmv";
+pub(crate) const AUDIO: &str = "mp3 wav flac aac ogg m4a wma";
+pub(crate) const DOCS: &str =
+    "pdf doc docx xls xlsx ppt pptx txt md rtf csv pages numbers key epub";
+pub(crate) const ARCHIVES: &str = "zip rar 7z tar gz bz2 xz dmg iso";
+pub(crate) const APPS: &str = "lnk url webloc desktop appref-ms exe app";
+const WORK: &str =
+    "psd ai aep prproj fig sketch xd blend c4d glb gltf obj fbx js ts json html css py";
+const PRESETS: [(&str, u32, &str); 8] = [
+    ("应用", 0x6366f1, APPS),
+    ("文档资料", 0xfacc15, DOCS),
+    ("视频素材", 0x0ea5e9, VIDEOS),
+    ("音频素材", 0x14b8a6, AUDIO),
+    ("图片素材", 0x22c55e, IMAGES),
+    ("重要工作", 0xf97316, WORK),
+    ("待处理", 0xef4444, ""),
+    ("归档备份", 0xa855f7, ARCHIVES),
+];
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Tag {
+    pub name: String,
+    pub color: [u8; 3],
+    pub extensions: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Gray,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct Item {
+    pub path: PathBuf,
+    pub tag: String,
+    pub size: u64,
+    pub modified: u64,
+    pub is_dir: bool,
+}
+
+impl Item {
+    pub fn from_path(path: &Path) -> Self {
+        let mut item = Self {
+            path: path.to_owned(),
+            ..Self::default()
+        };
+        if let Ok(meta) = path.metadata() {
+            item.update(&meta);
+        }
+        item
+    }
+
+    pub(crate) fn update(&mut self, meta: &Metadata) {
+        self.size = if meta.is_file() { meta.len() } else { 0 };
+        self.is_dir = meta.is_dir();
+        self.modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+    }
+}
+
+pub(crate) fn ignored(name: &str) -> bool {
+    matches!(
+        name,
+        "desktop.ini" | ".ds_store" | ".localized" | "thumbs.db" | ".deskdock-meta.json"
+    ) || name.starts_with("~$")
+}
+
+pub fn list_dir(path: &Path) -> Vec<Item> {
+    let mut items = Vec::new();
+    if let Ok(entries) = path.read_dir() {
+        for entry in entries.flatten() {
+            if !ignored(&entry.file_name().to_string_lossy().to_lowercase()) {
+                items.push(Item::from_path(&entry.path()));
+            }
+        }
+    }
+    items.sort_by_cached_key(|i| {
+        (
+            !i.is_dir,
+            i.path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase(),
+        )
+    });
+    items
+}
+
+#[derive(Clone, Debug)]
+pub struct DesktopEntry {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    /// Only entries without a reason are eligible for manual selection.
+    pub reason: Option<String>,
+}
+
+/// The shared desktop may be redirected. Ask Windows without creating it.
+#[cfg(windows)]
+pub fn public_desktop() -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr};
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_PublicDesktop, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
+    };
+    let mut raw = ptr::null_mut();
+    // The caller must free any returned allocation, including on failure.
+    let path = unsafe {
+        let hr = SHGetKnownFolderPath(
+            &FOLDERID_PublicDesktop,
+            KF_FLAG_DONT_VERIFY as u32,
+            ptr::null_mut(),
+            &mut raw,
+        );
+        let result = if hr >= 0 && !raw.is_null() {
+            let mut len = 0;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            let wide = std::slice::from_raw_parts(raw, len);
+            Some(PathBuf::from(OsString::from_wide(wide)))
+        } else {
+            None
+        };
+        CoTaskMemFree(raw.cast());
+        result
+    };
+    path.or_else(|| std::env::var_os("PUBLIC").map(|p| PathBuf::from(p).join("Desktop")))
+        .filter(|p| p.is_absolute())
+}
+
+#[cfg(not(windows))]
+pub fn public_desktop() -> Option<PathBuf> {
+    None
+}
+
+fn desktop_reason(name: &str, meta: &Metadata, skip: bool) -> Option<&'static str> {
+    if is_link(meta) {
+        return Some("链接或重解析点");
+    }
+    if !meta.is_file() && !meta.is_dir() {
+        return Some("特殊文件");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY,
+        };
+        let flags = meta.file_attributes();
+        if flags & FILE_ATTRIBUTE_SYSTEM != 0 {
+            return Some("系统项目");
+        }
+        if flags & FILE_ATTRIBUTE_HIDDEN != 0 {
+            return Some("隐藏项目");
+        }
+        if flags & FILE_ATTRIBUTE_TEMPORARY != 0 {
+            return Some("临时项目");
+        }
+    }
+    if name.starts_with('.') {
+        return Some("名称以点开头");
+    }
+    let ext = name.rsplit_once('.').map_or("", |p| p.1);
+    if name.starts_with("~$")
+        || matches!(
+            ext,
+            "crdownload"
+                | "part"
+                | "tmp"
+                | "download"
+                | "opdownload"
+                | "filepart"
+                | "!qb"
+                | "partial"
+        )
+    {
+        return Some("临时文件或未完成的下载");
+    }
+    if skip && matches!(ext, "lnk" | "url" | "webloc" | "desktop" | "appref-ms") {
+        return Some("偏好设置已跳过快捷方式");
+    }
+    None
+}
+
+/// Resolve existing ancestors too, since a new vault may not have been created yet.
+fn resolved_guard(path: &Path) -> PathBuf {
+    for parent in path.ancestors() {
+        if let (Ok(real), Ok(suffix)) = (fs::canonicalize(parent), path.strip_prefix(parent)) {
+            return real.join(suffix);
+        }
+    }
+    path.to_owned()
+}
+
+pub fn scan_desktop(
+    dir: &Path,
+    skip: bool,
+    root: &Path,
+    data: &Path,
+    exe: Option<&Path>,
+) -> Result<Vec<DesktopEntry>, String> {
+    let mut protected = vec![
+        (root, true, "收纳目录、其内容或上级目录"),
+        (data, false, "应用数据目录或其上级目录"),
+    ];
+    if let Some(exe) = exe {
+        protected.push((exe, false, "正在运行的程序或其上级目录"));
+    }
+    let resolved = resolved_guard(dir);
+    let guards: Vec<_> = protected
+        .into_iter()
+        .filter(|(p, _, _)| !p.as_os_str().is_empty())
+        .map(|(p, contents, label)| (p, resolved_guard(p), contents, label))
+        .collect();
+    scan_entries(dir, skip, |path| {
+        let actual = resolved.join(path.file_name()?);
+        guards.iter().find_map(|(target, real, contents, label)| {
+            let overlaps = |entry: &Path, guard: &Path| {
+                same_or_child(guard, entry) || (*contents && same_or_child(entry, guard))
+            };
+            (overlaps(path, target) || overlaps(&actual, real)).then_some(*label)
+        })
+    })
+}
+
+fn scan_entries(
+    dir: &Path,
+    skip: bool,
+    protected: impl Fn(&Path) -> Option<&'static str>,
+) -> Result<Vec<DesktopEntry>, String> {
+    let read_error = |e: io::Error| format!("无法读取桌面目录 {}，{e}", dir.display());
+    let mut out = Vec::new();
+    for entry in dir.read_dir().map_err(read_error)? {
+        // Enumeration errors have no trustworthy filename. Do not present a
+        // partial listing as a successful scan.
+        let entry = entry.map_err(read_error)?;
+        let path = entry.path();
+        let guard = protected(&path);
+        if let Some(item) = desktop_entry(path, entry.metadata(), skip, guard) {
+            out.push(item);
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+fn desktop_entry(
+    path: PathBuf,
+    metadata: io::Result<Metadata>,
+    skip: bool,
+    guard: Option<&str>,
+) -> Option<DesktopEntry> {
+    let (is_dir, reason) = match metadata {
+        Ok(meta) => {
+            let name = path.file_name()?.to_string_lossy().to_lowercase();
+            if meta.is_file() && !is_link(&meta) && ignored(&name) && !name.starts_with("~$") {
+                return None;
+            }
+            let reason = guard.or_else(|| desktop_reason(&name, &meta, skip));
+            (meta.is_dir(), reason.map(str::to_owned))
+        }
+        Err(e) => (false, Some(format!("无法读取文件属性，{e}"))),
+    };
+    Some(DesktopEntry {
+        path,
+        is_dir,
+        reason,
+    })
+}
+
+#[cfg(test)]
+fn desktop_candidates(dir: &Path, skip: bool) -> Vec<PathBuf> {
+    scan_entries(dir, skip, |_| None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| e.reason.is_none().then_some(e.path))
+        .collect()
+}
+
+/// Use an exclusive temporary file in the destination directory. A failed write
+/// cannot truncate the last successfully persisted metadata or index.
+pub(crate) fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(dir)?;
+    let (tmp, file) = loop {
+        let tmp = dir.join(format!(
+            ".tuck-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        let mut out = BufWriter::new(file);
+        write(&mut out)?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        drop(out);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub(crate) fn is_link(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+
+fn ordinary(path: &Path) -> io::Result<Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_link(&meta) || !(meta.is_file() || meta.is_dir()) {
+        return Err(io::Error::other(format!(
+            "为保护原文件，跳过链接或特殊文件 {}",
+            path.display()
+        )));
+    }
+    Ok(meta)
+}
+
+#[cfg(windows)]
+fn transfer_file(src: &Path, dst: &Path, copy: bool, directory: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CopyFileW, MoveFileExW, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH,
+    };
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (from, to) = (wide(src), wide(dst));
+    // Both paths are NUL-terminated and survive the call. Never specify
+    // MOVEFILE_REPLACE_EXISTING, including during restore.
+    let ok = unsafe {
+        if copy {
+            CopyFileW(from.as_ptr(), to.as_ptr(), 1)
+        } else {
+            // On different volumes MoveFileExW may copy successfully yet leave
+            // the original in place. Check the ability to remove it before copying.
+            let moved = MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH);
+            if moved == 0 && !directory && io::Error::last_os_error().raw_os_error() == Some(17) {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::DELETE;
+                let access = File::options().access_mode(DELETE).open(src).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("无法移除原件，请检查权限或关闭占用它的程序（{e}）"),
+                    )
+                })?;
+                drop(access);
+                MoveFileExW(
+                    from.as_ptr(),
+                    to.as_ptr(),
+                    MOVEFILE_WRITE_THROUGH | MOVEFILE_COPY_ALLOWED,
+                )
+            } else {
+                moved
+            }
+        }
+    };
+    if ok == 0 {
+        let e = io::Error::last_os_error();
+        if directory && e.raw_os_error() == Some(17) {
+            return Err(io::Error::other(
+                "文件夹跨盘请使用复制模式，或选择同一磁盘的收纳目录",
+            ));
+        }
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("权限不足或文件被占用（{e}）"),
+            ));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn transfer_file(src: &Path, dst: &Path, copy: bool, directory: bool) -> io::Result<()> {
+    if copy {
+        io::copy(&mut File::open(src)?, &mut File::create_new(dst)?)?;
+        Ok(())
+    } else if directory {
+        fs::create_dir(dst)?;
+        fs::rename(src, dst)
+    } else {
+        fs::hard_link(src, dst)?;
+        fs::remove_file(src)
+    }
+}
+
+fn transfer(src: &Path, dst: &Path, copy: bool) -> io::Result<()> {
+    let directory = ordinary(src)?.is_dir();
+    if directory && copy {
+        // Do not follow a child junction, or delete a partial copy recursively
+        // on failure. The source is always intact.
+        fs::create_dir(dst)?;
+        for child in src.read_dir()? {
+            let child = child?;
+            transfer(&child.path(), &dst.join(child.file_name()), true)?;
+        }
+        Ok(())
+    } else {
+        transfer_file(src, dst, copy, directory)
+    }
+}
+
+fn same_or_child(path: &Path, parent: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        Path::new(&path.to_string_lossy().to_lowercase())
+            .starts_with(parent.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(parent)
+    }
+}
+
+pub(crate) fn valid_tag(name: &str) -> bool {
+    !name.is_empty()
+        && !name.ends_with('.')
+        && name == name.trim()
+        && !name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+        && !name.chars().any(char::is_control)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct Vault {
+    items: Vec<Item>,
+    origins: HashMap<PathBuf, PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Library {
+    pub root: PathBuf,
+    pub tags: Vec<Tag>,
+    pub mappings: Vec<PathBuf>,
+    pub items: Vec<Item>,
+    origins: HashMap<PathBuf, PathBuf>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    file_colors: HashMap<PathBuf, FileColor>,
+    #[serde(default)]
+    vaults: HashMap<PathBuf, Vault>,
+    #[serde(skip)]
+    config: PathBuf,
+    #[serde(skip)]
+    error: Option<String>,
+}
+
+/// Only indexed files participate. No traversal or access to external volumes.
+#[derive(Debug, PartialEq)]
+pub struct TagScan {
+    root: PathBuf,
+    pub files: usize,
+    pub changes: Vec<TagChange>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct TagChange {
+    index: usize,
+    pub path: PathBuf,
+    pub from: String,
+    pub to: String,
+    pub unmatched: bool,
+    pub selected: bool,
+}
+
+impl TagScan {
+    pub fn selected(&self) -> usize {
+        self.changes.iter().filter(|c| c.selected).count()
+    }
+}
+
+impl Library {
+    pub fn load(dir: &Path, default_root: &Path) -> Self {
+        let config = dir.join("library.json");
+        let mut problem = None;
+        match fs::read(&config).and_then(|v| Ok(serde_json::from_slice::<Self>(&v)?)) {
+            Ok(mut library) => {
+                library.config = config;
+                library.refresh();
+                return library;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => problem = Some(format!("无法读取 {}，已暂停保存。{e}", config.display())),
+        }
+        Self {
+            config,
+            root: default_root.into(),
+            error: problem,
+            tags: PRESETS
+                .into_iter()
+                .map(|(name, rgb, exts)| Tag {
+                    name: name.to_owned(),
+                    color: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
+                    extensions: exts
+                        .split_whitespace()
+                        .map(|ext| format!(".{ext}"))
+                        .collect(),
+                })
+                .collect(),
+            mappings: vec![],
+            items: vec![],
+            origins: HashMap::new(),
+            file_colors: HashMap::new(),
+            vaults: HashMap::new(),
+        }
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        if let Some(e) = self.load_error() {
+            return Err(e.into());
+        }
+        atomic_write(&self.config, |out| Ok(serde_json::to_writer(out, self)?))
+            .map_err(|e| format!("无法保存 {}，{e}", self.config.display()))
+    }
+
+    pub fn refresh(&mut self) {
+        // Preserve restore records even if a drive goes offline.
+        for item in &mut self.items {
+            if let Ok(meta) = item.path.metadata() {
+                item.update(&meta);
+            }
+        }
+    }
+
+    fn data_root(&self) -> PathBuf {
+        resolved_guard(self.config.parent().unwrap_or(&self.config))
+    }
+
+    pub fn change_root(&mut self, new: &Path) -> Result<(), String> {
+        if !new.is_absolute() || new.to_str().is_none() {
+            return Err("请选择完整的目录路径".into());
+        }
+        if let Some(e) = self.load_error() {
+            return Err(e.into());
+        }
+        if resolved_guard(new) == self.data_root() {
+            return Err("请将收纳目录与应用配置目录分开".into());
+        }
+        fs::create_dir_all(new).map_err(|e| e.to_string())?;
+        let target = fs::canonicalize(new).map_err(|e| e.to_string())?;
+        let key = |p: &Path| p.to_string_lossy().to_lowercase();
+        if key(&self.root) == key(new)
+            || fs::canonicalize(&self.root).ok().as_ref() == Some(&target)
+        {
+            return Ok(());
+        }
+        let stored = self.vaults.keys().find(|p| key(p) == key(new)).cloned();
+        self.edit(|lib| {
+            let prev = Vault {
+                items: std::mem::take(&mut lib.items),
+                origins: std::mem::take(&mut lib.origins),
+            };
+            lib.vaults.insert(lib.root.clone(), prev);
+            lib.root = new.to_owned();
+            if let Some(next) = stored.and_then(|k| lib.vaults.remove(&k)) {
+                lib.items = next.items;
+                lib.origins = next.origins;
+            }
+            lib.refresh();
+        })
+    }
+
+    fn extension_tag(&self, path: &Path) -> Option<&Tag> {
+        let ext = path
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or_default();
+        let preset = |t: &Tag| PRESETS.iter().any(|p| p.0 == t.name);
+        self.tags
+            .iter()
+            .filter(|t| {
+                !ext.is_empty()
+                    && t.extensions.iter().any(|x| {
+                        x.trim()
+                            .trim_start_matches(['*', '.'])
+                            .eq_ignore_ascii_case(ext)
+                    })
+            })
+            .min_by_key(|t| preset(t))
+    }
+
+    pub fn scan_tags(&self) -> TagScan {
+        let mut scan = TagScan {
+            root: self.root.clone(),
+            files: 0,
+            changes: Vec::new(),
+        };
+        for (index, item) in self.items.iter().enumerate().filter(|(_, i)| !i.is_dir) {
+            scan.files += 1;
+            let rule = self.extension_tag(&item.path);
+            let to = rule.map_or("待处理", |t| t.name.as_str());
+            if item.tag != to {
+                scan.changes.push(TagChange {
+                    index,
+                    path: item.path.clone(),
+                    from: item.tag.clone(),
+                    to: to.to_owned(),
+                    unmatched: rule.is_none(),
+                    selected: true,
+                });
+            }
+        }
+        scan
+    }
+
+    pub fn apply_scan(&mut self, scan: &TagScan) -> Result<usize, String> {
+        let count = scan.selected();
+        if count == 0 {
+            return Ok(0);
+        }
+        // Confirm the exact previewed transition, ignoring only user checkboxes.
+        let mut current = self.scan_tags();
+        for (now, then) in current.changes.iter_mut().zip(&scan.changes) {
+            now.selected = then.selected;
+        }
+        if &current != scan {
+            return Err("收纳记录或后缀规则已变化，请重新扫描标签".into());
+        }
+        self.edit(|lib| {
+            if scan.changes.iter().any(|c| c.selected && c.unmatched)
+                && !lib.tags.iter().any(|t| t.name == "待处理")
+            {
+                lib.tags.push(Tag {
+                    name: "待处理".into(),
+                    color: [239, 68, 68],
+                    extensions: vec![],
+                });
+            }
+            for row in scan.changes.iter().filter(|c| c.selected) {
+                row.to.clone_into(&mut lib.items[row.index].tag);
+            }
+        })?;
+        Ok(count)
+    }
+
+    pub(crate) fn classify(&self, path: &Path, directory: bool) -> String {
+        let matched = self.extension_tag(path);
+        let fallback = if directory {
+            "归档备份"
+        } else {
+            "待处理"
+        };
+        matched
+            .or_else(|| self.tags.iter().find(|t| t.name == fallback))
+            .or_else(|| self.tags.first())
+            .map_or_else(String::new, |t| t.name.clone())
+    }
+
+    fn unique(&self, dir: &Path, source: &Path, directory: bool) -> io::Result<PathBuf> {
+        let name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let stem = if directory {
+            name
+        } else {
+            source.file_stem().unwrap_or(name)
+        };
+        for n in 0..100000 {
+            let mut candidate = dir.join(name);
+            if n > 0 {
+                let mut unique = stem.to_owned();
+                unique.push(format!(" ({n})"));
+                if !directory {
+                    if let Some(ext) = source.extension() {
+                        unique.push(".");
+                        unique.push(ext);
+                    }
+                }
+                candidate.set_file_name(unique);
+            }
+            // A temporarily missing directory can still have indexed descendants.
+            if !candidate.try_exists()?
+                && !self.items.iter().any(|item| {
+                    item.path == candidate || directory && item.path.starts_with(&candidate)
+                })
+            {
+                return Ok(candidate);
+            }
+        }
+        Err(io::Error::other("同名文件过多"))
+    }
+
+    pub fn collect(
+        &mut self,
+        src: &Path,
+        tag: Option<&str>,
+        copy: bool,
+        subfolders: bool,
+    ) -> Result<PathBuf, String> {
+        if let Some(e) = self.load_error() {
+            return Err(e.into());
+        }
+        let src = std::path::absolute(src).map_err(|e| e.to_string())?;
+        let meta = ordinary(&src).map_err(|e| e.to_string())?;
+        let tag = tag
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| self.classify(&src, meta.is_dir()), str::to_owned);
+        if !tag.is_empty() && (!valid_tag(&tag) || !self.tags.iter().any(|t| t.name == tag)) {
+            return Err("无效的标签".into());
+        }
+        if src.to_str().is_none() || src.file_name().is_none() || !self.root.is_absolute() {
+            return Err("请选择有效的收纳路径".into());
+        }
+        let source = fs::canonicalize(&src).map_err(|e| e.to_string())?;
+        let config = self.data_root();
+        if same_or_child(&self.root, &src)
+            || same_or_child(&config, &source)
+            || source.parent() == Some(&config)
+            || self.root == config
+        {
+            return Err("不能收纳保存目录、配置文件或它们的上级目录".into());
+        }
+        fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
+        let root = fs::canonicalize(&self.root).map_err(|e| e.to_string())?;
+        if root == config || same_or_child(&root, &source) {
+            return Err("不能收纳到配置目录或文件夹自身".into());
+        }
+        let existing = same_or_child(&source, &root);
+        let prior = self.items.iter().position(|i| i.path == src);
+        // Tagging an external file creates a reference, not a completed transfer.
+        if prior.is_some() && existing {
+            self.retag(&src, &tag)?;
+            return Ok(src);
+        }
+        let mut dest = src.clone();
+        if !existing {
+            let mut dir = self.root.clone();
+            if subfolders && !tag.is_empty() {
+                dir.push(&tag);
+                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                ordinary(&dir).map_err(|e| e.to_string())?;
+                if resolved_guard(&dir) == config {
+                    return Err("不能将项目放入应用配置目录".into());
+                }
+            }
+            dest = self
+                .unique(&dir, &src, meta.is_dir())
+                .map_err(|e| e.to_string())?;
+        }
+        let mut item = Item {
+            path: dest.clone(),
+            tag,
+            ..Item::default()
+        };
+        item.update(&meta);
+        let reference = prior.map(|n| (n, self.items.remove(n), self.origins.remove(&src)));
+        let moving = !copy && !existing;
+        let prior_colors = (!existing
+            && (self.has_file_colors(&dest) || moving && self.has_file_colors(&src)))
+        .then(|| self.file_colors.clone());
+        if prior_colors.is_some() {
+            self.relocate_file_colors(moving.then_some(src.as_path()), &dest);
+        }
+        if moving && meta.is_dir() {
+            self.relocate(&src, Some(&dest));
+        }
+        self.items.insert(0, item);
+        if moving {
+            self.origins.insert(dest.clone(), src.clone());
+        }
+        // A failed transfer must put back any pre-existing tag and all child paths.
+        let rollback = |lib: &mut Self| {
+            lib.items.remove(0);
+            lib.origins.remove(&dest);
+            if moving && meta.is_dir() {
+                lib.relocate(&dest, Some(&src));
+            }
+            if let Some(colors) = prior_colors {
+                lib.file_colors = colors;
+            }
+            if let Some((index, old, origin)) = reference {
+                lib.items.insert(index, old);
+                if let Some(p) = origin {
+                    lib.origins.insert(src.clone(), p);
+                }
+            }
+        };
+        // Persist the original path before moving anything.
+        if let Err(e) = self.save() {
+            rollback(self);
+            return Err(e);
+        }
+        if !existing {
+            if let Err(e) = transfer(&src, &dest, copy) {
+                rollback(self);
+                self.save()?;
+                return Err(format!("{e} · 收纳位置 {}", dest.display()));
+            }
+        }
+        Ok(dest)
+    }
+
+    pub fn restore(&mut self, path: &Path) -> Result<PathBuf, String> {
+        let origin = self.origins.get(path).ok_or("仅移动收纳的文件可以还原")?;
+        let parent = origin.parent().ok_or("原位置无效")?;
+        let directory = ordinary(path).map_err(|e| e.to_string())?.is_dir();
+        if !origin.is_absolute()
+            || same_or_child(parent, path)
+            || resolved_guard(parent) == self.data_root()
+        {
+            return Err("原位置无效".into());
+        }
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let dest = self
+            .unique(parent, origin, directory)
+            .map_err(|e| e.to_string())?;
+        self.save()?;
+        transfer(path, &dest, false).map_err(|e| format!("还原失败，{e}"))?;
+        if !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return Err(format!(
+                "已写入 {}，但无法确认收纳箱中的原件已移除，请检查两处文件",
+                dest.display()
+            ));
+        }
+        self.edit(|lib| {
+            lib.items.retain(|i| i.path != path);
+            lib.origins.remove(path);
+            if directory {
+                lib.relocate(path, Some(&dest));
+            }
+            lib.relocate_file_colors(Some(path), &dest);
+        })
+        .map_err(|e| format!("已还原到 {}，但记录清理失败。{e}", dest.display()))?;
+        Ok(dest)
+    }
+
+    fn edit(&mut self, change: impl FnOnce(&mut Self)) -> Result<(), String> {
+        let mut next = self.clone();
+        change(&mut next);
+        next.save()?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn file_colors(&self) -> &HashMap<PathBuf, FileColor> {
+        &self.file_colors
+    }
+
+    pub fn set_file_colors(
+        &mut self,
+        paths: &[PathBuf],
+        color: Option<FileColor>,
+    ) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("请选择文件".into());
+        }
+        let selected: std::collections::HashSet<_> = paths.iter().collect();
+        for path in &selected {
+            self.check_source(path)
+                .map_err(|error| format!("{} · {error}", path.display()))?;
+        }
+        if selected
+            .iter()
+            .all(|path| self.file_colors.get(*path).copied() == color)
+        {
+            return Ok(());
+        }
+        self.edit(|lib| {
+            for path in selected {
+                if let Some(color) = color {
+                    lib.file_colors.insert(path.clone(), color);
+                } else {
+                    lib.file_colors.remove(path);
+                }
+            }
+        })
+    }
+
+    fn has_file_colors(&self, root: &Path) -> bool {
+        self.file_colors.keys().any(|path| path.starts_with(root))
+    }
+
+    fn relocate_file_colors(&mut self, src: Option<&Path>, dst: &Path) {
+        let mut moved = Vec::new();
+        self.file_colors.retain(|path, color| {
+            if let Some(rest) = src.and_then(|src| path.strip_prefix(src).ok()) {
+                let target = if rest.as_os_str().is_empty() {
+                    dst.to_owned()
+                } else {
+                    dst.join(rest)
+                };
+                moved.push((target, *color));
+                false
+            } else {
+                // Any old mark at an otherwise unused destination had belonged to a different file.
+                !path.starts_with(dst)
+            }
+        });
+        self.file_colors.extend(moved);
+    }
+
+    #[cfg(test)]
+    pub fn tag_reference(&mut self, path: &Path, tag: &str) -> Result<(), String> {
+        self.tag_references(&[path.to_owned()], tag)
+    }
+
+    // A multi-selection is one transaction. Validate every new reference before
+    // publishing a single index; retaining a tag never transfers a file.
+    pub fn tag_references(&mut self, paths: &[PathBuf], tag: &str) -> Result<(), String> {
+        if !tag.is_empty() && !self.tags.iter().any(|t| t.name == tag) {
+            return Err("找不到标签".into());
+        }
+        let selected: std::collections::HashSet<_> = paths.iter().collect();
+        let mut missing = selected.clone();
+        for item in &self.items {
+            missing.remove(&item.path);
+        }
+        if tag.is_empty() && !missing.is_empty() {
+            return Err("请选择已有标签".into());
+        }
+        let mut added = Vec::with_capacity(missing.len());
+        for path in paths {
+            if missing.remove(path) {
+                let meta = ordinary(path).map_err(|e| format!("{} · {e}", path.display()))?;
+                let mut item = Item {
+                    path: path.clone(),
+                    tag: tag.into(),
+                    ..Item::default()
+                };
+                item.update(&meta);
+                added.push(item);
+            }
+        }
+        self.edit(|lib| {
+            for item in &mut lib.items {
+                if selected.contains(&item.path) {
+                    tag.clone_into(&mut item.tag);
+                }
+            }
+            lib.items.splice(..0, added);
+        })
+    }
+
+    pub fn check_source(&self, path: &Path) -> Result<(), String> {
+        if let Some(msg) = self.load_error() {
+            return Err(msg.into());
+        }
+        ordinary(path).map_err(|e| e.to_string())?;
+        let src = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        let config = self.data_root();
+        let vault = resolved_guard(&self.root);
+        let in_test_vault =
+            vault != config && same_or_child(&vault, &config) && same_or_child(&src, &vault);
+        if !path.is_absolute()
+            || path.file_name().is_none()
+            || path.to_str().is_none()
+            || same_or_child(&vault, &src)
+            || same_or_child(&config, &src)
+            || same_or_child(&src, &config) && !in_test_vault
+            || std::env::current_exe().is_ok_and(|exe| same_or_child(&resolved_guard(&exe), &src))
+            || self
+                .mappings
+                .iter()
+                .chain(self.vaults.keys())
+                .any(|p| same_or_child(&resolved_guard(p), &src))
+        {
+            return Err("不能操作收纳箱、映射根目录、程序或配置文件".into());
+        }
+        Ok(())
+    }
+
+    pub fn move_to(&mut self, src: &Path, dir: &Path) -> Result<PathBuf, String> {
+        self.check_source(src)?;
+        let dest = fs::canonicalize(dir).map_err(|e| e.to_string())?;
+        let source = fs::canonicalize(src).map_err(|e| e.to_string())?;
+        if !dir.is_absolute() || !ordinary(dir).is_ok_and(|m| m.is_dir()) || dir.to_str().is_none()
+        {
+            return Err("目标目录不可用".into());
+        }
+        if dest == self.data_root() {
+            return Err("不能将项目放入应用配置目录".into());
+        }
+        if same_or_child(&dest, &source) {
+            return Err("不能移入自身或子文件夹".into());
+        }
+        if source.parent() == Some(dest.as_path()) {
+            return Err("已在此文件夹中".into());
+        }
+        let dst = self
+            .unique(dir, src, source.is_dir())
+            .map_err(|e| e.to_string())?;
+        transfer(src, &dst, false).map_err(|e| e.to_string())?;
+        if src.try_exists().unwrap_or(true) {
+            return Err("未能确认原件已移走，请检查两处文件".into());
+        }
+        let inside = same_or_child(&dest, &resolved_guard(&self.root));
+        if self.items.iter().any(|i| i.path.starts_with(src))
+            || self.has_file_colors(src)
+            || self.has_file_colors(&dst)
+        {
+            self.edit(|lib| {
+                lib.relocate(src, inside.then_some(&dst));
+                lib.relocate_file_colors(Some(src), &dst);
+            })
+            .map_err(|e| format!("已移到 {}，更新索引失败 · {e}", dst.display()))?;
+        }
+        Ok(dst)
+    }
+
+    // Rebase whole subtrees, including independently tagged or restorable children.
+    fn relocate(&mut self, src: &Path, dst: Option<&Path>) {
+        self.items.retain_mut(|i| {
+            let Ok(rest) = i.path.strip_prefix(src) else {
+                return true;
+            };
+            let origin = self.origins.remove(&i.path);
+            let Some(dst) = dst else { return false };
+            i.path = if rest.as_os_str().is_empty() {
+                dst.to_owned()
+            } else {
+                dst.join(rest)
+            };
+            if let Some(p) = origin {
+                self.origins.insert(i.path.clone(), p);
+            }
+            true
+        });
+    }
+
+    // A shell drop may be cancelled, copied, moved, or only partially completed.
+    pub fn reconcile(&mut self, paths: &[PathBuf]) -> Result<usize, String> {
+        let gone: Vec<_> = paths
+            .iter()
+            .filter(|p| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+            .collect();
+        let keep = |p: &Path| !gone.iter().any(|root| p.starts_with(root));
+        if self.items.iter().any(|i| !keep(&i.path))
+            || self.file_colors.keys().any(|path| !keep(path))
+        {
+            self.edit(|lib| {
+                lib.items.retain(|i| keep(&i.path));
+                lib.origins.retain(|p, _| keep(p));
+                lib.file_colors.retain(|path, _| keep(path));
+            })?;
+        }
+        Ok(gone.len())
+    }
+
+    pub fn forget(&mut self, path: &Path) -> Result<(), String> {
+        self.edit(|lib| {
+            lib.items.retain(|i| i.path != path);
+            lib.origins.remove(path);
+        })
+    }
+
+    pub fn retag(&mut self, path: &Path, tag: &str) -> Result<(), String> {
+        if !tag.is_empty() && !self.tags.iter().any(|t| t.name == tag) {
+            return Err("找不到标签".into());
+        }
+        let index = self
+            .items
+            .iter()
+            .position(|i| i.path == path)
+            .ok_or("找不到收纳记录")?;
+        self.edit(|lib| lib.items[index].tag = tag.to_owned())
+    }
+
+    // Store the rule and its references in one commit, including inactive vaults.
+    pub fn set_tag(
+        &mut self,
+        index: Option<usize>,
+        replacement: Option<Tag>,
+    ) -> Result<(), String> {
+        if index.is_some_and(|i| i >= self.tags.len()) {
+            return Err("找不到标签".into());
+        }
+        if let Some(tag) = &replacement {
+            if !valid_tag(&tag.name)
+                || self
+                    .tags
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| Some(i) != index && t.name.eq_ignore_ascii_case(&tag.name))
+            {
+                return Err("请使用合法且不重复的标签名".into());
+            }
+        }
+        self.edit(|lib| {
+            if let Some(i) = index {
+                let new_name = replacement.as_ref().map_or("", |t| t.name.as_str());
+                let old = &lib.tags[i].name;
+                if old != new_name {
+                    for item in lib
+                        .items
+                        .iter_mut()
+                        .chain(lib.vaults.values_mut().flat_map(|v| &mut v.items))
+                    {
+                        if item.tag == *old {
+                            new_name.clone_into(&mut item.tag);
+                        }
+                    }
+                }
+                if let Some(tag) = replacement {
+                    lib.tags[i] = tag;
+                } else {
+                    lib.tags.remove(i);
+                }
+            } else if let Some(tag) = replacement {
+                lib.tags.push(tag);
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A newly-created, uniquely named directory containing generated fixtures only.
+    pub fn fixture(run: impl FnOnce(&Path)) {
+        static ID: AtomicU64 = AtomicU64::new(0);
+        let root = fs::canonicalize("target").unwrap();
+        let dir = root.join(format!(
+            "tuck-test-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        run(&dir);
+        let actual = fs::canonicalize(&dir).unwrap();
+        assert_eq!(actual.parent(), Some(root.as_path()));
+        assert_eq!(actual, dir);
+        fs::remove_dir_all(actual).unwrap();
+    }
+
+    #[test]
+    fn file_colors_persist_without_affecting_files_or_categories() {
+        fixture(|base| {
+            let config = base.join("cfg");
+            let root = base.join("vault");
+            let marked = base.join("mapped");
+            fs::create_dir(&marked).unwrap();
+            let first = marked.join("资料.txt");
+            let second = marked.join("notes.md");
+            fs::write(&first, b"first").unwrap();
+            fs::write(&second, b"second").unwrap();
+            let mut lib = Library::load(&config, &root);
+            lib.mappings.push(marked);
+            lib.tag_reference(&first, "重要工作").unwrap();
+            let before: serde_json::Value =
+                serde_json::from_slice(&fs::read(&lib.config).unwrap()).unwrap();
+            assert!(before.get("file_colors").is_none());
+            let mut lib = Library::load(&config, &root);
+            let selection = [first.clone(), second.clone(), first.clone()];
+            lib.set_file_colors(&selection, Some(FileColor::Red))
+                .unwrap();
+
+            let mut lib = Library::load(&config, &root);
+            assert_eq!(lib.file_colors().len(), 2);
+            assert_eq!(lib.file_colors()[&first], FileColor::Red);
+            assert_eq!(lib.file_colors()[&second], FileColor::Red);
+            assert_eq!(lib.items.len(), 1);
+            assert_eq!(lib.items[0].tag, "重要工作");
+            assert_eq!(lib.items[0].path, first);
+            assert_eq!(fs::read(&first).unwrap(), b"first");
+            assert_eq!(fs::read(&second).unwrap(), b"second");
+            assert!(!root.exists());
+
+            let persisted = fs::read(&lib.config).unwrap();
+            assert!(lib
+                .set_file_colors(
+                    &[first.clone(), base.join("missing")],
+                    Some(FileColor::Blue)
+                )
+                .is_err());
+            assert_eq!(lib.file_colors()[&first], FileColor::Red);
+            assert_eq!(fs::read(&lib.config).unwrap(), persisted);
+            lib.set_file_colors(&selection, None).unwrap();
+            assert!(Library::load(&config, &root).file_colors().is_empty());
+        });
+    }
+
+    #[test]
+    fn file_colors_follow_a_moved_directory_and_its_children() {
+        fixture(|base| {
+            let config = base.join("cfg");
+            let root = base.join("vault");
+            let original = base.join("origin");
+            fs::create_dir(&original).unwrap();
+            let child = original.join("报告.md");
+            fs::write(&child, b"content").unwrap();
+            let mut lib = Library::load(&config, &root);
+            lib.set_file_colors(std::slice::from_ref(&original), Some(FileColor::Orange))
+                .unwrap();
+            lib.set_file_colors(std::slice::from_ref(&child), Some(FileColor::Blue))
+                .unwrap();
+            let collected = lib.collect(&original, None, false, false).unwrap();
+            let nested = root.join("nested");
+            fs::create_dir(&nested).unwrap();
+            let moved = lib.move_to(&collected, &nested).unwrap();
+            let mut lib = Library::load(&config, &root);
+            assert!(!lib.file_colors().contains_key(&original));
+            assert!(!lib.file_colors().contains_key(&collected));
+            assert_eq!(lib.file_colors()[&moved], FileColor::Orange);
+            assert_eq!(lib.file_colors()[&moved.join("报告.md")], FileColor::Blue);
+            assert_eq!(lib.restore(&moved).unwrap(), original);
+            let lib = Library::load(&config, &root);
+            assert_eq!(lib.file_colors()[&original], FileColor::Orange);
+            assert_eq!(lib.file_colors()[&child], FileColor::Blue);
+            assert_eq!(lib.file_colors().len(), 2);
+            assert_eq!(fs::read(&child).unwrap(), b"content");
+        });
+    }
+
+    #[test]
+    fn rescan_uses_saved_rules_and_preserves_originals_and_other_vaults() {
+        fixture(|base| {
+            let data = base.join("cfg");
+            let root = base.join("first");
+            let mut lib = Library::load(&data, &root);
+            let old = base.join("inactive.txt");
+            fs::write(&old, b"old").unwrap();
+            lib.tag_reference(&old, "重要工作").unwrap();
+            lib.change_root(&base.join("current")).unwrap();
+            let file = base.join("sample.TXT");
+            fs::write(&file, b"hello").unwrap();
+            let collected = lib.collect(&file, Some("图片素材"), false, true).unwrap();
+            let folder = base.join("folder.txt");
+            fs::create_dir(&folder).unwrap();
+            lib.tag_reference(&folder, "图片素材").unwrap();
+            for name in ["稿件", "笔记"] {
+                lib.set_tag(
+                    None,
+                    Some(Tag {
+                        name: name.into(),
+                        extensions: vec!["*.txt".into()],
+                        ..Tag::default()
+                    }),
+                )
+                .unwrap();
+            }
+            let disk = fs::read(&lib.config).unwrap();
+            let plan = lib.scan_tags();
+            assert_eq!(plan.files, 1);
+            assert_eq!(plan.changes.len(), 1);
+            assert_eq!(plan.changes[0].to, "稿件");
+            assert_eq!(lib.classify(&file, false), "稿件");
+            assert_eq!(fs::read(&lib.config).unwrap(), disk);
+            lib.tags.swap(8, 9);
+            assert!(lib.apply_scan(&plan).is_err());
+            assert_eq!(fs::read(&lib.config).unwrap(), disk);
+            assert_eq!(lib.scan_tags().changes[0].to, "笔记");
+            assert_eq!(lib.apply_scan(&lib.scan_tags()).unwrap(), 1);
+            let mut lib = Library::load(&data, &root);
+            assert!(lib.scan_tags().changes.is_empty());
+            assert_eq!(
+                lib.items.iter().find(|i| i.path == folder).unwrap().tag,
+                "图片素材"
+            );
+            assert_eq!(fs::read(&collected).unwrap(), b"hello");
+            assert_eq!(lib.restore(&collected).unwrap(), file);
+            assert_eq!(fs::read(&file).unwrap(), b"hello");
+            lib.change_root(&root).unwrap();
+            assert_eq!(lib.items[0].tag, "重要工作");
+            assert_eq!(fs::read(&old).unwrap(), b"old");
+        })
+    }
+
+    #[test]
+    fn rescan_all_subsets_including_unmatched_and_manual_labels() {
+        fixture(|base| {
+            let mut source = Library::load(&base.join("cfg"), &base.join("vault"));
+            source.tags.retain(|t| t.name != "待处理");
+            for name in ["a.pdf", "b.unknown", "README", "d.PnG"] {
+                let path = base.join(name);
+                fs::write(&path, b"keep").unwrap();
+                source.tag_reference(&path, "重要工作").unwrap();
+            }
+            source.items[0].tag.clear();
+            for mask in 0u8..16 {
+                let mut lib = source.clone();
+                lib.save().unwrap();
+                let mut plan = lib.scan_tags();
+                assert_eq!(plan.changes.len(), 4);
+                for (i, c) in plan.changes.iter_mut().enumerate() {
+                    c.selected = mask & (1 << i) != 0;
+                }
+                assert_eq!(lib.apply_scan(&plan).unwrap(), mask.count_ones() as usize);
+                let saved = Library::load(&base.join("cfg"), &base.join("vault"));
+                assert_eq!(
+                    saved.tags.iter().filter(|t| t.name == "待处理").count(),
+                    usize::from(mask & 6 != 0)
+                );
+                for (i, item) in saved.items.iter().enumerate() {
+                    let expected = if mask & (1 << i) != 0 {
+                        match item.path.file_name().unwrap().to_str().unwrap() {
+                            "a.pdf" => "文档资料",
+                            "d.PnG" => "图片素材",
+                            "b.unknown" | "README" => "待处理",
+                            _ => panic!("unexpected sample"),
+                        }
+                    } else {
+                        &source.items[i].tag
+                    };
+                    assert_eq!(item.tag, expected);
+                    assert_eq!(fs::read(&item.path).unwrap(), b"keep");
+                }
+                assert_eq!(saved.scan_tags().changes.len(), 4 - plan.selected());
+            }
+        })
+    }
+
+    #[test]
+    fn rescan_rolls_back_on_failed_save_or_changed_rows() {
+        fixture(|base| {
+            let mut lib = Library::load(&base.join("cfg"), &base.join("vault"));
+            let file = base.join("a.txt");
+            fs::write(&file, b"keep").unwrap();
+            lib.tag_reference(&file, "应用").unwrap();
+            let scan = lib.scan_tags();
+            lib.retag(&file, "重要工作").unwrap();
+            assert!(lib.apply_scan(&scan).is_err());
+            let scan = lib.scan_tags();
+            let saved = fs::read(&lib.config).unwrap();
+            let real = lib.config.clone();
+            lib.config = file.join("not-a-directory");
+            assert!(lib.apply_scan(&scan).is_err());
+            assert_eq!(lib.items[0].tag, "重要工作");
+            assert_eq!(fs::read(real).unwrap(), saved);
+            assert_eq!(fs::read(file).unwrap(), b"keep");
+        })
+    }
+
+    #[test]
+    fn tag_is_virtual_move_is_physical_and_shell_cancellation_is_safe() {
+        fixture(|base| {
+            let vault = base.join("vault");
+            let mut lib = Library::load(&base.join("cfg"), &vault);
+            let dir = base.join("重要");
+            fs::create_dir(&dir).unwrap();
+            lib.mappings.push(dir.clone());
+            let file = base.join("test.txt");
+            fs::write(&file, "123").unwrap();
+            lib.tag_reference(&file, &lib.tags[0].name.clone()).unwrap();
+            assert!(file.exists() && !vault.exists());
+            assert_eq!(lib.reconcile(std::slice::from_ref(&file)).unwrap(), 0);
+            assert_eq!(lib.items.len(), 1);
+            fs::write(dir.join("test.txt"), "old").unwrap();
+            let new = lib.move_to(&file, &dir).unwrap();
+            assert_eq!(new, dir.join("test (1).txt"));
+            assert_eq!(fs::read(new).unwrap(), b"123");
+            assert!(!file.exists() && lib.items.is_empty());
+            assert!(lib.check_source(&dir).is_err());
+        })
+    }
+    #[test]
+    fn inside_move_preserves_restore_and_outside_drop_reconciles() {
+        fixture(|base| {
+            let vault = base.join("vault");
+            let mut lib = Library::load(&base.join("cfg"), &vault);
+            let file = base.join("a.txt");
+            fs::write(&file, "123").unwrap();
+            let src = lib.collect(&file, None, false, false).unwrap();
+            let sub = vault.join("sub");
+            fs::create_dir(&sub).unwrap();
+            assert!(lib.move_to(&sub, &sub).is_err());
+            assert!(lib.move_to(&src, &vault).is_err());
+            let moved = lib.move_to(&src, &sub).unwrap();
+            assert_eq!(lib.restore(&moved).unwrap(), file);
+            let src = lib.collect(&file, None, false, false).unwrap();
+            fs::rename(&src, &file).unwrap();
+            assert_eq!(lib.reconcile(&[src]).unwrap(), 1);
+            assert!(lib.items.is_empty() && lib.origins.is_empty());
+        })
+    }
+    #[test]
+    fn move_reload_restore_never_overwrites() {
+        fixture(|base| {
+            let (settings, vault) = (base.join("cfg"), base.join("vault"));
+            let mut lib = Library::load(&settings, &vault);
+            fs::create_dir(&vault).unwrap();
+            let src = base.join("钱谱.PDF");
+            let old = vault.join("钱谱.PDF");
+            fs::write(&old, b"vault").unwrap();
+            fs::write(&src, b"original").unwrap();
+            let dest = lib.collect(&src, None, false, false).unwrap();
+            assert!(!src.exists());
+            assert_eq!(lib.items[0].tag, "文档资料");
+            assert_eq!(fs::read(&old).unwrap(), b"vault");
+            assert_eq!(fs::read(&dest).unwrap(), b"original");
+            lib.retag(&dest, "待处理").unwrap();
+            let index = lib.tags.iter().position(|t| t.name == "待处理").unwrap();
+            lib.set_tag(
+                Some(index),
+                Some(Tag {
+                    name: "稍后".into(),
+                    ..lib.tags[index].clone()
+                }),
+            )
+            .unwrap();
+            let mut lib = Library::load(&settings, &vault);
+            assert_eq!(lib.items[0].tag, "稍后");
+            fs::write(&src, b"outside").unwrap();
+            let restored = lib.restore(&dest).unwrap();
+            assert_eq!(fs::read(&src).unwrap(), b"outside");
+            assert_eq!(fs::read(&restored).unwrap(), b"original");
+            assert!(!dest.exists());
+            assert!(Library::load(&settings, &vault).items.is_empty());
+        });
+    }
+
+    #[test]
+    fn folder_copy_move_tags_and_mappings() {
+        fixture(|base| {
+            let (settings, vault) = (base.join("cfg"), base.join("vault"));
+            let mut lib = Library::load(&settings, &vault);
+            let src = base.join("样本");
+            fs::create_dir(&src).unwrap();
+            let child = src.join("test.jpg");
+            fs::write(&child, b"content").unwrap();
+            lib.tags.push(Tag {
+                name: "自定义".into(),
+                extensions: vec!["*.JPG".into()],
+                color: [1, 2, 3],
+            });
+            lib.mappings.push(src.clone());
+            let copied = lib.collect(&child, None, true, true).unwrap();
+            assert_eq!(copied, vault.join("自定义").join("test.jpg"));
+            assert!(lib.restore(&copied).is_err());
+            lib.forget(&copied).unwrap();
+            assert!(copied.is_file() && child.is_file());
+            let linked = Library::load(&settings, &vault);
+            assert_eq!(list_dir(&linked.mappings[0])[0].path, child);
+            assert!(lib.collect(&vault, None, false, false).is_err());
+            assert!(lib.collect(base, None, false, false).is_err());
+            assert!(lib
+                .set_tag(
+                    Some(lib.tags.len() - 1),
+                    Some(Tag {
+                        name: "..".into(),
+                        ..Default::default()
+                    })
+                )
+                .is_err());
+            let folder = lib.collect(&src, None, true, true).unwrap();
+            assert_eq!(fs::read(folder.join("test.jpg")).unwrap(), b"content");
+            assert_eq!(lib.items[0].tag, "归档备份");
+            let moved = lib.collect(&src, None, false, true).unwrap();
+            assert!(!src.exists());
+            assert_eq!(lib.restore(&moved).unwrap(), src);
+            assert!(child.exists());
+        });
+    }
+
+    fn find_desktop_entry<'a>(entries: &'a [DesktopEntry], name: &str) -> &'a DesktopEntry {
+        entries
+            .iter()
+            .find(|item| item.path.ends_with(name))
+            .unwrap()
+    }
+
+    #[test]
+    fn desktop_scans_keep_identical_names_separate_and_explain_skips() {
+        fixture(|base| {
+            let root = base.join("vault");
+            let personal = base.join("personal");
+            let shared = base.join("shared");
+            for dir in [&personal, &shared] {
+                fs::create_dir(dir).unwrap();
+                fs::write(dir.join("shared.LNK"), b"example").unwrap();
+            }
+            fs::create_dir(personal.join("folder")).unwrap();
+            for name in [".hidden", "~$foo.docx", "file.crdownload", "desktop.ini"] {
+                fs::write(personal.join(name), b"sample").unwrap();
+            }
+            let entries = scan_desktop(&personal, false, &root, base, None).unwrap();
+            assert_eq!(entries.len(), 5);
+            let folder = find_desktop_entry(&entries, "folder");
+            assert!(folder.is_dir && folder.reason.is_none());
+            let shortcut = find_desktop_entry(&entries, "shared.LNK");
+            assert!(!shortcut.is_dir && shortcut.reason.is_none());
+            assert_eq!(shortcut.path, personal.join("shared.LNK"));
+            for name in [".hidden", "~$foo.docx", "file.crdownload"] {
+                assert!(find_desktop_entry(&entries, name).reason.is_some());
+            }
+            let public = scan_desktop(&shared, false, &root, base, None).unwrap();
+            assert_eq!(public.len(), 1);
+            assert_eq!(public[0].path, shared.join("shared.LNK"));
+            assert!(public[0].reason.is_none());
+            let filtered = scan_desktop(&shared, true, &root, base, None).unwrap();
+            assert!(filtered[0].reason.as_deref().unwrap().contains("快捷方式"));
+            assert_eq!(
+                desktop_candidates(&personal, true),
+                vec![folder.path.clone()]
+            );
+        });
+    }
+
+    #[test]
+    fn desktop_protects_vault_app_and_their_ancestors() {
+        fixture(|base| {
+            let desktop = base.join("desk");
+            fs::create_dir(&desktop).unwrap();
+            for name in ["bin", "state", "vault", "vault-sibling"] {
+                fs::create_dir(desktop.join(name)).unwrap();
+            }
+            let root = desktop.join("vault").join("pending");
+            let data = desktop.join("state").join("data");
+            let exe = desktop.join("bin").join("sample.exe");
+            fs::create_dir(&data).unwrap();
+            fs::write(&exe, b"example").unwrap();
+            let entries = scan_desktop(&desktop, false, &root, &data, Some(&exe)).unwrap();
+            for name in ["bin", "state", "vault"] {
+                assert!(find_desktop_entry(&entries, name).reason.is_some());
+            }
+            assert!(find_desktop_entry(&entries, "vault-sibling")
+                .reason
+                .is_none());
+            let bin = scan_desktop(&desktop.join("bin"), false, &root, &data, Some(&exe)).unwrap();
+            assert!(find_desktop_entry(&bin, "sample.exe").reason.is_some());
+            let inside = scan_desktop(&desktop, false, &desktop, &data, None).unwrap();
+            assert!(inside.iter().all(|item| item.reason.is_some()));
+            assert!(!root.exists());
+        });
+    }
+
+    #[test]
+    fn desktop_reports_directory_and_metadata_errors() {
+        fixture(|base| {
+            let missing = base.join("missing");
+            let file = base.join("file");
+            fs::write(&file, b"sample").unwrap();
+            for path in [&missing, &file] {
+                let error = scan_desktop(path, false, base, base, None).unwrap_err();
+                assert!(error.contains(&path.display().to_string()));
+            }
+            let item =
+                desktop_entry(missing.clone(), missing.symlink_metadata(), false, None).unwrap();
+            assert_eq!(item.path, missing);
+            assert!(item.reason.as_deref().unwrap().contains("属性"));
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_explains_windows_hidden_attributes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        fixture(|base| {
+            let dir = base.join("desk");
+            fs::create_dir(&dir).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .attributes(FILE_ATTRIBUTE_HIDDEN)
+                .open(dir.join("hidden.txt"))
+                .unwrap();
+            let entries = scan_desktop(&dir, false, &base.join("vault"), base, None).unwrap();
+            assert_eq!(entries[0].reason.as_deref(), Some("隐藏项目"));
+            assert!(desktop_candidates(&dir, false).is_empty());
+        });
+    }
+
+    #[test]
+    fn desktop_filters_and_switch_preserve_origins() {
+        fixture(|base| {
+            let desktop = base.join("fake-desktop");
+            fs::create_dir(&desktop).unwrap();
+            for name in [
+                "test.lnk",
+                "test.jpg",
+                "~$a.txt",
+                "file.tmp",
+                "desktop.ini",
+                ".test",
+            ] {
+                fs::write(desktop.join(name), b"demo").unwrap();
+            }
+            let src = desktop.join("test.jpg");
+            assert_eq!(desktop_candidates(&desktop, true), vec![src.clone()]);
+            assert_eq!(desktop_candidates(&desktop, false).len(), 2);
+            let (settings, vault) = (base.join("cfg"), base.join("first"));
+            let mut lib = Library::load(&settings, &vault);
+            let dest = lib.collect(&src, None, false, false).unwrap();
+            lib.change_root(&base.join("second")).unwrap();
+            assert!(dest.exists() && lib.items.is_empty());
+            let mut lib = Library::load(&settings, &vault);
+            lib.change_root(&vault).unwrap();
+            assert_eq!(lib.items[0].path, dest);
+            assert_eq!(lib.restore(&dest).unwrap(), src);
+        });
+    }
+
+    // All 32 combinations of 5 independent choices, with an exact replay case.
+    #[test]
+    fn generated_reference_collect_reload_restore() {
+        for case in 0_u8..32 {
+            fixture(|base| {
+                let (copy, folders, reference, collision, tree) = (
+                    case & 1 != 0,
+                    case & 2 != 0,
+                    case & 4 != 0,
+                    case & 8 != 0,
+                    case & 16 != 0,
+                );
+                let cfg = base.join("cfg");
+                let vault = base.join("vault");
+                let mut lib = Library::load(&cfg, &vault);
+                let src = base.join("稿件.v2.txt");
+                let data = |p: &Path| if tree { p.join("子项") } else { p.to_owned() };
+                if tree {
+                    fs::create_dir(&src).unwrap();
+                }
+                fs::write(data(&src), [case]).unwrap();
+                if tree {
+                    lib.tag_reference(&data(&src), "重要工作").unwrap();
+                }
+                if reference {
+                    lib.tag_reference(&src, "待处理").unwrap();
+                }
+                let dir = if folders {
+                    vault.join("文档资料")
+                } else {
+                    vault.clone()
+                };
+                let old = dir.join(src.file_name().unwrap());
+                if collision {
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::write(&old, b"old").unwrap();
+                }
+                let dst = lib.collect(&src, Some("文档资料"), copy, folders).unwrap();
+                assert_eq!(dst.parent(), Some(dir.as_path()), "case {case}");
+                assert_eq!(fs::read(data(&dst)).unwrap(), [case]);
+                assert_eq!(src.exists(), copy, "case {case}");
+                if collision {
+                    assert_eq!(fs::read(old).unwrap(), b"old");
+                }
+                let mut lib = Library::load(&cfg, &vault);
+                assert_eq!(lib.items.len(), 1 + usize::from(tree));
+                assert!(lib.items.iter().all(|i| i.path.exists()));
+                assert_eq!(lib.origins.len(), usize::from(!copy));
+                if copy {
+                    assert!(lib.restore(&dst).is_err());
+                    assert_eq!(fs::read(data(&src)).unwrap(), [case]);
+                } else {
+                    if collision {
+                        fs::write(&src, b"new").unwrap();
+                    }
+                    let restored = lib.restore(&dst).unwrap();
+                    if collision {
+                        assert_eq!(fs::read(&src).unwrap(), b"new");
+                    }
+                    assert_eq!(fs::read(data(&restored)).unwrap(), [case]);
+                    let lib = Library::load(&cfg, &vault);
+                    assert!(lib.origins.is_empty());
+                    assert_eq!(lib.items.len(), usize::from(tree));
+                    if tree {
+                        assert_eq!(lib.items[0].path, data(&restored));
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn failed_index_commit_rolls_back_tagged_trees() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let mut lib = Library::load(&cfg, &vault);
+            let src = base.join("source");
+            let child = src.join("a");
+            fs::create_dir(&src).unwrap();
+            fs::write(&child, b"keep").unwrap();
+            for p in [&src, &child] {
+                lib.tag_reference(p, "待处理").unwrap();
+            }
+            // A directory cannot be replaced with the atomic metadata file.
+            lib.config = cfg.join("blocked");
+            fs::create_dir(&lib.config).unwrap();
+            let before = serde_json::to_vec(&lib).unwrap();
+            for copy in [false, true] {
+                assert!(lib.collect(&src, None, copy, false).is_err());
+                assert_eq!(serde_json::to_vec(&lib).unwrap(), before);
+                assert_eq!(fs::read(&child).unwrap(), b"keep");
+                assert!(!vault.join("source").exists());
+            }
+        });
+    }
+
+    #[test]
+    fn config_files_are_neither_sources_nor_destinations() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            fs::create_dir(&cfg).unwrap();
+            let mut lib = Library::load(&cfg, &base.join("vault"));
+            lib.save().unwrap();
+            assert!(lib.change_root(&cfg).is_err());
+            for name in [
+                "settings.json",
+                "calendar.json",
+                "groups.json",
+                "search-v1.json",
+            ] {
+                let source = base.join(name);
+                let config = cfg.join(name);
+                fs::write(&source, b"user").unwrap();
+                assert!(lib.move_to(&source, &cfg).is_err());
+                assert!(!config.exists());
+                fs::write(&config, b"config").unwrap();
+                for copy in [true, false] {
+                    assert!(lib.collect(&config, None, copy, false).is_err());
+                }
+                assert_eq!(fs::read(config).unwrap(), b"config");
+                assert_eq!(fs::read(source).unwrap(), b"user");
+            }
+        });
+    }
+
+    #[test]
+    fn tag_changes_are_atomic_across_vaults() {
+        fixture(|dir| {
+            let cfg = dir.join("cfg");
+            let roots = [dir.join("first"), dir.join("second")];
+            let mut lib = Library::load(&cfg, &roots[0]);
+            for root in &roots {
+                fs::create_dir(root).unwrap();
+                lib.change_root(root).unwrap();
+                let path = root.join("sample");
+                fs::write(&path, b"keep").unwrap();
+                lib.tag_reference(&path, "待处理").unwrap();
+            }
+            let idx = lib.tags.iter().position(|t| t.name == "待处理").unwrap();
+            for invalid in ["..", "文件/夹", "重要工作", "", " x "] {
+                let before = fs::read(&lib.config).unwrap();
+                assert!(lib
+                    .set_tag(
+                        Some(idx),
+                        Some(Tag {
+                            name: invalid.into(),
+                            ..Tag::default()
+                        })
+                    )
+                    .is_err());
+                assert_eq!(fs::read(&lib.config).unwrap(), before);
+            }
+            for new_name in ["重新分类", ""] {
+                let rule = (!new_name.is_empty()).then(|| Tag {
+                    name: new_name.into(),
+                    ..Tag::default()
+                });
+                lib.set_tag(Some(idx), rule).unwrap();
+                for root in &roots {
+                    lib.change_root(root).unwrap();
+                    assert_eq!(lib.items[0].tag, new_name);
+                    assert_eq!(fs::read(&lib.items[0].path).unwrap(), b"keep");
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn atomic_tag_batches_preserve_paths_and_reject_partial_input() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let mut lib = Library::load(&cfg, &vault);
+            let paths: Vec<_> = (0..6).map(|n| base.join(format!("{n}.txt"))).collect();
+            for path in &paths {
+                fs::write(path, b"original").unwrap();
+            }
+            for mask in 1u32..64 {
+                let mut batch: Vec<_> = paths
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                batch.push(batch[0].clone());
+                lib.tag_references(&batch, "重要工作").unwrap();
+                assert_eq!(
+                    lib.items.iter().filter(|it| it.tag == "重要工作").count(),
+                    mask.count_ones() as usize
+                );
+                lib.tag_references(&batch, "待处理").unwrap();
+                let before = fs::read(&lib.config).unwrap();
+                batch.push(base.join("missing"));
+                assert!(lib.tag_references(&batch, "重要工作").is_err());
+                assert_eq!(before, fs::read(&lib.config).unwrap());
+                assert!(lib
+                    .items
+                    .iter()
+                    .all(|it| it.tag == "待处理" && it.path.is_file()));
+            }
+            assert_eq!(lib.items.len(), paths.len());
+            assert!(lib.origins.is_empty() && !vault.exists());
+        })
+    }
+
+    #[test]
+    #[ignore = "compares persisted per-item edits with one batch"]
+    fn bench_tags() {
+        fixture(|base| {
+            let mut lib = Library::load(&base.join("cfg"), &base.join("vault"));
+            let paths: Vec<_> = (0..300)
+                .map(|n| base.join(format!("sample-{n:03}.txt")))
+                .collect();
+            for path in &paths {
+                fs::write(path, []).unwrap();
+            }
+            lib.tag_references(&paths, "待处理").unwrap();
+            for _ in 0..5 {
+                let baseline = lib.clone();
+                let start = std::time::Instant::now();
+                for path in &paths {
+                    lib.retag(path, "重要工作").unwrap();
+                }
+                let sequential = start.elapsed();
+                let reference = fs::read(&lib.config).unwrap();
+                lib = baseline;
+                lib.save().unwrap();
+                let start = std::time::Instant::now();
+                lib.tag_references(&paths, "重要工作").unwrap();
+                let batch = start.elapsed();
+                assert_eq!(lib.items.len(), 300);
+                assert_eq!(fs::read(&lib.config).unwrap(), reference);
+                lib.tag_references(&paths, "待处理").unwrap();
+                println!(
+                    "tags count=300 old_ns={} new_ns={}",
+                    sequential.as_nanos(),
+                    batch.as_nanos()
+                );
+            }
+        })
+    }
+
+    #[test]
+    fn broken_metadata_blocks_transfers() {
+        fixture(|base| {
+            let (settings, vault) = (base.join("cfg"), base.join("vault"));
+            fs::create_dir(&settings).unwrap();
+            let saved = settings.join("library.json");
+            fs::write(&saved, b"broken").unwrap();
+            let mut lib = Library::load(&settings, &vault);
+            let src = base.join("sample");
+            fs::write(&src, b"keep").unwrap();
+            assert!(lib.load_error().is_some());
+            assert!(lib.save().is_err());
+            assert!(lib.collect(&src, None, false, false).is_err());
+            assert_eq!(fs::read(&saved).unwrap(), b"broken");
+            assert!(src.exists());
+        });
+    }
+}

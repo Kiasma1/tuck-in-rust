@@ -1,0 +1,869 @@
+#![windows_subsystem = "windows"]
+mod calendar;
+mod dialogs;
+mod drawer;
+mod files;
+mod library;
+mod organize;
+mod platform;
+mod preview;
+mod runtime;
+mod search;
+mod settings;
+mod skin;
+mod transfer;
+use egui::*;
+use library::{Item, Library, Tag};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use serde::{Deserialize, Serialize};
+use skin::*;
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::Foundation::RECT;
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const PRODUCT: &str = concat!("Tuck In v", env!("CARGO_PKG_VERSION"));
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+struct Prefs {
+    lang: usize,
+    edge: usize,
+    scope: usize,
+    zone: usize,
+    width: u32,
+    delay: u32,
+    hide: u32,
+    copy: bool,
+    subfolders: bool,
+    skip: bool,
+    watch: bool,
+    popup: bool,
+    hint: bool,
+    active_monitor: bool,
+    shortcut: bool,
+    login: bool,
+    calendar: bool,
+    pinned: bool,
+    bubble: [f32; 3],
+    top_h: f32,
+}
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            lang: 0,
+            edge: 0,
+            scope: 0,
+            zone: 1,
+            width: 4,
+            delay: 80,
+            hide: 160,
+            copy: false,
+            subfolders: true,
+            skip: false,
+            watch: false,
+            popup: true,
+            hint: true,
+            active_monitor: false,
+            shortcut: true,
+            login: false,
+            calendar: true,
+            pinned: false,
+            bubble: [0.; 3],
+            top_h: 0.,
+        }
+    }
+}
+impl Prefs {
+    fn validate(&mut self) {
+        self.lang = self.lang.min(7);
+        self.edge = self.edge.min(2);
+        self.scope = self.scope.min(2);
+        self.zone = self.zone.min(2);
+        self.width = self.width.clamp(1, 40);
+        self.delay = self.delay.min(2000);
+        self.hide = self.hide.min(5000);
+    }
+}
+#[derive(Clone, PartialEq, Eq, Debug, Hash, Default)]
+enum View {
+    #[default]
+    None,
+    All,
+    Untagged,
+    Calendar,
+    Tag(usize),
+    Map(usize),
+    Search,
+}
+#[derive(Default)]
+struct Editor {
+    idx: Option<usize>,
+    name: String,
+    ext: String,
+    color: [u8; 3],
+    first: bool,
+}
+#[derive(Default)]
+struct Watch {
+    known: HashMap<PathBuf, (u64, u64, u8)>,
+    ready: bool,
+}
+struct Shot {
+    folder: PathBuf,
+    stage: usize,
+    count: u32,
+    start: Instant,
+    stage_start: Instant,
+}
+struct App {
+    prefs: Prefs,
+    dir: PathBuf,
+    sandbox: bool,
+    hwnd: isize,
+    work: RECT,
+    tray: Option<platform::Tray>,
+    pass: bool,
+    icons: Icons,
+    library: Library,
+    directory: Option<(PathBuf, std::sync::mpsc::Receiver<Vec<Item>>)>,
+    listed: Option<PathBuf>,
+    search: search::Search,
+    calendar: calendar::Calendar,
+    files: files::Files,
+    query: String,
+    filter: String,
+    view: View,
+    items: Vec<Item>,
+    path: Vec<PathBuf>,
+    reindex: bool,
+    show: bool,
+    anim_at: Instant,
+    anim_from: f32,
+    amount: f32,
+    entered: Option<Instant>,
+    left: Option<Instant>,
+    grace: Instant,
+    target: f32,
+    beak: f32,
+    hover: Option<(View, Instant)>,
+    preview_left: Option<Instant>,
+    drag_tag: Option<usize>,
+    drop_tag: Option<String>,
+    drop_folder: Option<PathBuf>,
+    recycling: Option<Vec<PathBuf>>,
+    new_folder: Option<dialogs::FolderDraft>,
+    drag_finished: bool,
+    settings: bool,
+    editor: Option<Editor>,
+    tag_scan: Option<library::TagScan>,
+    organize: Option<organize::Sheet>,
+    info: Option<(String, Instant)>,
+    last_poll: Instant,
+    watch: Watch,
+    shot: Option<Shot>,
+    focus_search: bool,
+}
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let check = args
+        .windows(2)
+        .find(|w| w[0] == "--check-ui")
+        .map(|w| PathBuf::from(&w[1]));
+    let native = args
+        .windows(2)
+        .find(|w| w[0] == "--native-test")
+        .map(|w| PathBuf::from(&w[1]));
+    let sandbox = check.is_some() || native.is_some() || args.iter().any(|s| s == "--sandbox");
+    if !sandbox && !platform::unique() {
+        return Ok(());
+    }
+    if let Some(folder) = check.as_ref().or(native.as_ref()) {
+        // Every diagnostic run owns a fresh location. An old config could point at a real vault.
+        if fs::create_dir(folder).is_err() {
+            eprintln!("Choose a new --check-ui folder");
+            std::process::exit(2)
+        }
+    }
+    let dir = if sandbox {
+        check
+            .clone()
+            .or_else(|| native.clone())
+            .unwrap_or_else(|| std::env::temp_dir().join("TuckInRust-Sandbox"))
+            .join("data")
+    } else {
+        dirs::data_local_dir()
+            .expect("LOCALAPPDATA")
+            .join("TuckInRust")
+    };
+    fs::create_dir_all(&dir).expect("create app data");
+    let mut prefs: Prefs = fs::read(dir.join("settings.json"))
+        .ok()
+        .and_then(|s| serde_json::from_slice(&s).ok())
+        .unwrap_or_default();
+    prefs.validate();
+    if check.is_some() {
+        prefs = Prefs {
+            lang: 1,
+            pinned: true,
+            ..Default::default()
+        }
+    }
+    if native.is_some() {
+        prefs.shortcut = false;
+        prefs.popup = false;
+        platform::test_mode();
+    }
+    let review = !sandbox && args.iter().any(|s| s == "--review-desktop");
+    let shown = native.is_none()
+        && !args.iter().any(|a| a == "--hidden")
+        && (review || prefs.pinned || args.iter().any(|a| a == "--open") || sandbox);
+    let ico = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon.png")).unwrap();
+    let opts = eframe::NativeOptions {
+        dithering: false,
+        viewport: ViewportBuilder::default()
+            .with_title("Tuck In")
+            .with_position([0., 0.])
+            .with_inner_size([800., 650.])
+            .with_decorations(false)
+            .with_taskbar(false)
+            .with_transparent(true)
+            .with_mouse_passthrough(true)
+            .with_always_on_top()
+            .with_active(false)
+            .with_drag_and_drop(true)
+            .with_icon(ico),
+        persist_window: false,
+        vsync: true,
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "Tuck In",
+        opts,
+        Box::new(move |cc| {
+            let hwnd = match cc.window_handle()?.as_raw() {
+                RawWindowHandle::Win32(h) => h.hwnd.get(),
+                _ => unreachable!(),
+            };
+            let ctx = &cc.egui_ctx;
+            fonts(ctx);
+            set_lang(prefs.lang);
+            let work = platform::monitor(false);
+            platform::place(hwnd, work);
+            platform::toggle_input(hwnd, true);
+            let root = if sandbox {
+                dir.join("DeskTag收纳箱")
+            } else {
+                dirs::document_dir()
+                    .unwrap_or_else(|| dir.clone())
+                    .join("DeskTag收纳箱")
+            };
+            let library = Library::load(&dir, &root);
+            let calendar = calendar::Calendar::load(&dir);
+            let mut files = files::Files::default();
+            files.set_dir(&dir);
+            let mut info = library.load_error().map(|s| (s.to_owned(), Instant::now()));
+            if check.is_none() {
+                platform::watch_cursor(ctx.clone());
+            }
+            let tray = if sandbox && native.is_none() {
+                None
+            } else {
+                let mut tray = platform::Tray::new();
+                if !tray.hotkey(prefs.shortcut) {
+                    info = Some(("Alt + Space 正被占用，可从托盘打开".into(), Instant::now()))
+                }
+                if !tray.ok {
+                    info = Some(("托盘图标创建失败，请从设置退出".into(), Instant::now()))
+                }
+                Some(tray)
+            };
+
+            let now = Instant::now();
+            let shot = check.map(|folder| Shot {
+                folder,
+                stage: 0,
+                count: 0,
+                start: now,
+                stage_start: now,
+            });
+            let mut app = App {
+                prefs,
+                dir: dir.clone(),
+                sandbox,
+                hwnd,
+                work,
+                tray,
+                pass: true,
+                icons: Icons::new(ctx),
+                library,
+                directory: None,
+                listed: None,
+                search: search::Search::new(&dir),
+                calendar,
+                files,
+                query: String::new(),
+                filter: "全部".into(),
+                view: View::None,
+                items: vec![],
+                path: vec![],
+                reindex: false,
+                show: shown,
+                anim_at: now,
+                anim_from: 0.,
+                amount: 0.,
+                entered: None,
+                left: None,
+                grace: now + Duration::from_secs(3),
+                target: 132.,
+                beak: 132.,
+                hover: None,
+                preview_left: None,
+                drag_tag: None,
+                drop_tag: None,
+                drop_folder: None,
+                recycling: None,
+                new_folder: None,
+                drag_finished: false,
+                settings: false,
+                editor: None,
+                tag_scan: None,
+                organize: None,
+                info,
+                last_poll: now,
+                watch: Watch::default(),
+                shot,
+                focus_search: false,
+            };
+            if review && shown {
+                app.organize_dialog();
+                if let Some(sheet) = &mut app.organize {
+                    sheet.review_only();
+                }
+            }
+            Ok(Box::new(app))
+        }),
+    );
+    result
+}
+fn samples(lib: &mut Library) {
+    lib.items.clear();
+    let _ = fs::create_dir_all(&lib.root);
+    for (n, idx) in [
+        ("暖日山谷摄影.png", 4),
+        ("深灰界面视觉稿.png", 4),
+        ("暗夜极光壁纸.png", 4),
+        ("山谷旅行.html", 1),
+        ("产品设计规范-v2.md", 1),
+        ("季度排期表.xlsx", 1),
+        ("年度路线图-2026.md", 5),
+        ("用户使用指南.txt", 1),
+        ("周会纪要-12月.txt", 1),
+        ("版本发布清单.txt", 5),
+        ("待整理灵感草稿.txt", 6),
+        ("项目资源归档-2026.zip", 7),
+        ("轻音乐-专注背景.mp3", 3),
+        ("界面交互演示.mp4", 2),
+    ] {
+        let path = lib.root.join(n);
+        // Populate only the isolated visual check. Never replace an existing file.
+        if let Ok(mut dest) = std::fs::File::create_new(&path) {
+            use std::io::Write;
+            if n.ends_with(".png") {
+                let mut img = image::RgbImage::new(350, 220);
+                for (x, y, pixel) in img.enumerate_pixels_mut() {
+                    let u = x as f32 / 350.;
+                    let v = y as f32 / 220.;
+                    let data = match idx {
+                        4 if n.starts_with('暖') => {
+                            let k = (-10. * ((u - 0.7).powi(2) + (v - 0.4).powi(2))).exp();
+                            if v > 0.65 + 0.07 * (5. * u).sin() {
+                                [23, 23, 31]
+                            } else {
+                                [
+                                    (31. + 210. * k) as u8,
+                                    (29. + 119. * k) as u8,
+                                    (98. - 21. * k) as u8,
+                                ]
+                            }
+                        }
+                        4 if n.starts_with('深') => {
+                            if (40..310).contains(&x) && (36..185).contains(&y) {
+                                if x < 116 {
+                                    [35, 35, 39]
+                                } else {
+                                    [48, 48, 52]
+                                }
+                            } else {
+                                [20, 20, 24]
+                            }
+                        }
+                        _ => [
+                            20,
+                            (30. + 117. * (1. - v)) as u8,
+                            (68. + 68. * v + 36. * (6. * u).cos()) as u8,
+                        ],
+                    };
+                    *pixel = image::Rgb(data)
+                }
+                let _ = img.write_to(&mut dest, image::ImageFormat::Png);
+            } else if n.ends_with(".html") {
+                let _=dest.write_all("<!doctype html><meta charset=utf-8><style>body{padding:80px;color:#164745;background:linear-gradient(120deg,#e2f6ec,#8bc6bf);font:32px sans-serif}h1{margin:30px 0;font-size:100px}</style>TRAVEL JOURNAL &nbsp; / &nbsp; 06<h1>山谷旅行</h1>沿着溪流，走进夏天。".as_bytes());
+            } else if n.ends_with(".txt") || n.ends_with(".md") {
+                let _ = write!(
+                    dest,
+                    "{}\n\n1. 极速全盘索引优化\n2. 桌面整理与文档预览\n3. 更新使用说明",
+                    n.split('.').next().unwrap()
+                );
+            }
+        }
+        lib.items.push(Item {
+            path,
+            tag: lib.tags[idx].name.clone(),
+            modified: 1797500000 + lib.items.len() as u64,
+            size: 190,
+            is_dir: false,
+        });
+    }
+}
+fn easing(t: f32, open: bool) -> f32 {
+    let (x1, y1, x2, y2) = if open {
+        (0.22, 1., 0.36, 1.)
+    } else {
+        (0.32, 0., 0.2, 1.)
+    };
+    let curve = |a: f32, b: f32, s: f32| {
+        3. * (1. - s).powi(2) * s * a + 3. * (1. - s) * s * s * b + s.powi(3)
+    };
+    let (mut l, mut h) = (0., 1.);
+    for _ in 0..15 {
+        let m = (l + h) / 2.;
+        if curve(x1, x2, m) < t {
+            l = m
+        } else {
+            h = m
+        }
+    }
+    if t >= 1. {
+        1.
+    } else if t <= 0. {
+        0.
+    } else {
+        curve(y1, y2, (l + h) / 2.)
+    }
+}
+fn trigger(s: Rect, c: &Prefs) -> Rect {
+    let mut zone = s;
+    let w = c.width as f32;
+    match c.edge {
+        2 => zone.max.y = zone.min.y + w,
+        1 => zone.min.x = zone.max.x - w,
+        _ => zone.max.x = zone.min.x + w,
+    }
+    let (lo, hi, center, span) = if c.edge == 2 {
+        (&mut zone.min.x, &mut zone.max.x, s.center().x, s.width())
+    } else {
+        (&mut zone.min.y, &mut zone.max.y, s.center().y, s.height())
+    };
+    let half = match c.zone {
+        0 => 46.,
+        1 => span * 0.3,
+        _ => span,
+    };
+    *lo = lo.max(center - half);
+    *hi = hi.min(center + half);
+    zone.intersect(s)
+}
+fn in_zone(p: Pos2, s: Rect, c: &Prefs) -> bool {
+    trigger(s, c).contains(p)
+}
+impl App {
+    fn notify(&mut self, s: impl ToString) {
+        self.info = Some((s.to_string(), Instant::now()));
+    }
+    fn save(&mut self) {
+        if self.shot.is_some() {
+            return;
+        }
+        if let Err(e) = library::atomic_write(&self.dir.join("settings.json"), |out| {
+            Ok(serde_json::to_writer_pretty(out, &self.prefs)?)
+        }) {
+            self.notify(e)
+        }
+    }
+    fn persist(&mut self) {
+        if let Err(e) = self.library.save() {
+            self.notify(e)
+        }
+        self.refresh();
+    }
+    fn close_panel(&mut self) {
+        self.view = View::None;
+        self.query.clear();
+        self.path.clear();
+        self.directory = None;
+        self.listed = None;
+        self.files.hide();
+        self.recycling = None;
+        self.new_folder = None;
+        self.preview_left = None;
+    }
+    fn toggle(&mut self, show: bool) {
+        if self.show != show {
+            self.anim_from = self.amount;
+            self.show = show;
+            self.anim_at = Instant::now();
+        }
+        self.entered = None;
+        self.left = None;
+        if show {
+            self.grace = Instant::now() + Duration::from_millis(520)
+        } else {
+            self.close_panel();
+            self.settings = false;
+            self.editor = None;
+            self.tag_scan = None;
+            self.organize = None;
+            self.hover = None;
+        }
+    }
+    fn select(&mut self, view: View, p: f32) {
+        self.select_panel(view, p, false);
+    }
+    fn select_panel(&mut self, view: View, p: f32, preserve_drag: bool) {
+        self.preview_left = None;
+        if self.view == View::None {
+            self.beak = p;
+        }
+        self.target = p;
+        if self.view != view || preserve_drag && !self.path.is_empty() {
+            if view != View::Search {
+                self.query.clear();
+            } else {
+                self.filter = "全部".into();
+            }
+            self.view = view;
+            self.path.clear();
+            self.files.change_view(preserve_drag);
+            self.refresh();
+        }
+    }
+    fn folder(&self) -> Option<&PathBuf> {
+        self.path.last().or_else(|| {
+            if let View::Map(i) = self.view {
+                self.library.mappings.get(i)
+            } else {
+                None
+            }
+        })
+    }
+    fn refresh(&mut self) {
+        if let Some(path) = self.folder().cloned() {
+            if self.listed.as_ref() != Some(&path) {
+                self.items.clear();
+                self.listed = Some(path.clone());
+            }
+            if self.directory.as_ref().is_some_and(|(p, _)| p == &path) {
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.directory = Some((path.clone(), rx));
+            std::thread::spawn(move || {
+                let _ = tx.send(library::list_dir(&path));
+            });
+            return;
+        }
+        self.directory = None;
+        self.listed = None;
+        let lib = &self.library;
+        self.items = match self.view {
+            View::Search => {
+                let accepts = search::matcher(&self.query, &self.filter);
+                let mut v: Vec<_> = lib
+                    .items
+                    .iter()
+                    .filter(|i| accepts(i))
+                    .take(300)
+                    .cloned()
+                    .collect();
+                if v.len() == 300 {
+                    self.items = v;
+                    return;
+                }
+                let mut seen: std::collections::HashSet<_> =
+                    v.iter().map(|it| it.path.clone()).collect();
+                v.extend(
+                    self.search
+                        .query(&self.query, &self.filter)
+                        .into_iter()
+                        .filter(|it| seen.insert(it.path.clone()))
+                        .take(300 - v.len()),
+                );
+                v
+            }
+            View::All => lib.items.clone(),
+            View::Untagged => lib
+                .items
+                .iter()
+                .filter(|i| i.tag.is_empty())
+                .cloned()
+                .collect(),
+            View::Tag(n) => lib
+                .items
+                .iter()
+                .filter(|i| lib.tags.get(n).is_some_and(|tag| i.tag == tag.name))
+                .cloned()
+                .collect(),
+            _ => vec![],
+        };
+    }
+    fn title(&self) -> String {
+        if let Some(p) = self.path.last() {
+            return leaf(p);
+        }
+        match self.view {
+            View::All => t("allFilesTitle"),
+            View::Untagged => t("untaggedTitle"),
+            View::Tag(i) => self
+                .library
+                .tags
+                .get(i)
+                .map(|v| tr(&v.name))
+                .unwrap_or_default(),
+            View::Map(i) => self
+                .library
+                .mappings
+                .get(i)
+                .map(|p| leaf(p))
+                .unwrap_or_default(),
+            View::Search => t("searchTitle"),
+            _ => String::new(),
+        }
+    }
+    fn start_search(&mut self) {
+        let roots = if self.sandbox {
+            vec![self.dir.clone()]
+        } else {
+            vec![]
+        };
+        self.search.start(roots);
+        self.reindex = true;
+    }
+    fn command(&mut self, ctx: &Context, n: u32) {
+        if let Some(sheet) = self.organize.as_ref() {
+            if sheet.busy() {
+                if n == 11 {
+                    self.notify("请先停止整理，等待当前项目完成后再退出");
+                }
+                return;
+            }
+            if n == 9 || n == 2 {
+                return;
+            }
+            if n == 10 {
+                self.organize = None;
+            }
+        }
+        match n {
+            1..=3 => {
+                let open = n == 2 || n == 1 && !self.show;
+                self.toggle(open);
+                if open {
+                    self.grace = Instant::now() + Duration::from_secs(3);
+                    if !self.sandbox {
+                        platform::focus(self.hwnd)
+                    }
+                }
+            }
+            4 => {
+                self.prefs.pinned = !self.prefs.pinned;
+                self.toggle(true)
+            }
+            5..=7 => {
+                self.prefs.edge = (n - 5) as usize;
+                self.toggle(true)
+            }
+            8 => self.open_root(),
+            9 => {
+                self.toggle(true);
+                self.organize_dialog()
+            }
+            10 => {
+                self.toggle(true);
+                self.settings = true;
+                if !self.sandbox {
+                    platform::focus(self.hwnd)
+                }
+            }
+            11 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            _ => {}
+        }
+    }
+    fn dimensions(&self, s: Rect) -> (Rect, Rect) {
+        let w = s.width();
+        let h = s.height();
+        let pref = &self.prefs;
+        let edge = pref.edge;
+        let bw = pref.bubble[edge];
+        let d = 1. - self.amount;
+        if edge == 2 {
+            let max = (w - 32.).max(240.);
+            let width = if bw > 0. { bw.max(520.).min(max) } else { max };
+            let high = (h - 176.).max(200.);
+            let bh = if pref.top_h > 0. {
+                pref.top_h.max(330.)
+            } else {
+                (high * 0.84).max(440.)
+            }
+            .min(high);
+            (
+                rect(16., 10. - 150. * d, w - 32., 134.),
+                rect((w - width) / 2., 166., width, bh),
+            )
+        } else {
+            let max = (w - 326.).max(240.);
+            let bw = if bw > 0. {
+                bw.max(460.).min(max)
+            } else {
+                max.min(1080.)
+            };
+            (
+                rect(
+                    if edge == 0 {
+                        10. - 300. * d
+                    } else {
+                        w - 284. + 300. * d
+                    },
+                    14.,
+                    274.,
+                    h - 28.,
+                ),
+                rect(
+                    if edge == 0 { 306. } else { w - 306. - bw },
+                    22.,
+                    bw,
+                    h - 44.,
+                ),
+            )
+        }
+    }
+    fn resize(&mut self, ui: &mut Ui, r: Rect) {
+        let e = self.prefs.edge;
+        let mut edges = vec![(if e == 1 { r.left() } else { r.right() }, false)];
+        if e == 2 {
+            edges.push((r.left(), false));
+            edges.push((r.bottom(), true))
+        }
+        for (i, (p, y)) in edges.into_iter().enumerate() {
+            let a = if y {
+                rect(r.left() + 10., p - 4., r.width() - 20., 8.)
+            } else {
+                rect(p - 4., r.top() + 10., 8., r.height() - 20.)
+            };
+            let h = ui
+                .interact(a, Id::new(("resize", i)), Sense::click_and_drag())
+                .on_hover_cursor(if y {
+                    CursorIcon::ResizeVertical
+                } else {
+                    CursorIcon::ResizeHorizontal
+                });
+            if h.double_clicked() {
+                if y {
+                    self.prefs.top_h = 0.
+                } else {
+                    self.prefs.bubble[e] = 0.
+                }
+            }
+            if h.dragged() {
+                if y {
+                    self.prefs.top_h = r.height() + h.drag_delta().y;
+                } else {
+                    let scale = if e == 2 {
+                        if i == 0 {
+                            2.
+                        } else {
+                            -2.
+                        }
+                    } else if e == 1 {
+                        -1.
+                    } else {
+                        1.
+                    };
+                    self.prefs.bubble[e] = r.width() + scale * h.drag_delta().x;
+                }
+            }
+        }
+    }
+    fn overlay(&mut self, ui: &mut Ui, s: Rect, r: Rect, pointer: Pos2) {
+        if self.view == View::None {
+            return;
+        }
+        let edge = self.prefs.edge;
+        if (self.target - self.beak).abs() < 0.4 {
+            self.beak = self.target
+        } else {
+            self.beak += (self.target - self.beak) * 0.24;
+            ui.ctx().request_repaint();
+        }
+        bubble(ui.painter(), r, edge, self.beak);
+        if self.view == View::Calendar {
+            if self.calendar.ui(ui, r) {
+                self.close_panel()
+            }
+        } else {
+            let title = self.title();
+            let status = if self.search.busy() {
+                t("searchIndexing")
+            } else {
+                let mut label = t("searchIndexed").replace("{n}", &self.search.len().to_string());
+                if self.search.truncated {
+                    label.push_str(" · 已达索引上限");
+                }
+                label
+            };
+            let folder_target = self.drop_folder.clone().or_else(|| {
+                if matches!(self.view, View::Map(_)) && r.contains(pointer) {
+                    self.folder().cloned()
+                } else {
+                    None
+                }
+            });
+            self.files.drag_target(
+                self.drop_tag.clone(),
+                folder_target,
+                self.dimensions(s).0.union(r),
+                pointer,
+            );
+            self.files.configure(
+                matches!(self.view, View::Map(_)),
+                self.prefs.subfolders,
+                &self.query,
+                &status,
+            );
+            if let Some(act) = self.files.ui(
+                ui,
+                r,
+                &title,
+                &self.items,
+                &self.library.tags,
+                self.view == View::Search,
+                !self.path.is_empty(),
+                self.library.file_colors(),
+            ) {
+                self.file_action(act);
+            }
+            self.files.overlay(ui, s);
+        }
+        if !self.files.active() {
+            self.resize(ui, r);
+        }
+    }
+}
+fn leaf(p: &Path) -> String {
+    p.file_name()
+        .unwrap_or(p.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}

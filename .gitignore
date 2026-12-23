@@ -1,0 +1,14 @@
+/target/
+/dist/
+
+# Local workspace metadata
+/.serena/
+/AGENTS.md
+/.idea/
+/.vscode/
+/.env
+/.env.*
+
+# Local comparison images can contain test output paths.
+# Reviewed screenshots for the README live under assets/.
+/tests/*.png
