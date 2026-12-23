@@ -1,4 +1,5 @@
 use super::*;
+use library::validate_folder_name;
 impl raw_window_handle::HasDisplayHandle for App {
     fn display_handle(
         &self,
@@ -81,45 +82,6 @@ pub(super) struct FolderDraft {
     name: String,
     error: Option<String>,
     focus: bool,
-}
-
-fn validate_folder_name(name: &str) -> Result<(), &'static str> {
-    if name.is_empty() {
-        return Err("请输入文件夹名称");
-    }
-    if name != name.trim() || name.ends_with('.') {
-        return Err("名称的首尾不能有空白，末尾不能有句点");
-    }
-    if name.chars().any(|c| {
-        c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-    }) || !matches!(
-        Path::new(name).components().collect::<Vec<_>>().as_slice(),
-        [std::path::Component::Normal(_)]
-    ) {
-        return Err("请输入单个文件夹名称，不能包含路径或非法字符");
-    }
-    if name.encode_utf16().count() > 255 {
-        return Err("文件夹名称太长");
-    }
-    let head = name.split('.').next().unwrap_or(name).trim_end();
-    let device = head.to_ascii_uppercase();
-    if matches!(
-        device.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        device.strip_prefix(prefix).is_some_and(|suffix| {
-            matches!(
-                suffix,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    }) {
-        return Err("此名称由 Windows 保留");
-    }
-    if library::ignored(&name.to_ascii_lowercase()) {
-        return Err("此名称由 Tuck In 保留");
-    }
-    Ok(())
 }
 
 fn create_child_folder(parent: &Path, name: &str) -> Result<(), String> {
@@ -244,9 +206,7 @@ impl App {
             };
             match result {
                 Ok(()) => {
-                    self.directory = None;
-                    self.search.invalidate();
-                    self.refresh();
+                    self.reload_files();
                     self.notify(format!("已创建「{}」", draft.name));
                     return;
                 }
@@ -269,6 +229,7 @@ impl App {
         {
             if !self.library.mappings.contains(&path) {
                 self.library.mappings.push(path);
+                self.search.invalidate();
                 self.persist();
             } else {
                 self.notify("该文件夹已经映射")
@@ -311,41 +272,22 @@ impl App {
         self.grace = Instant::now() + Duration::from_secs(2);
     }
     pub fn collect_paths(&mut self, paths: Vec<PathBuf>, tag: Option<String>) {
-        let mut ok = 0;
-        let n = paths.len();
-        let mut error = None;
-        for path in paths {
-            if self.sandbox && !path.starts_with(&self.dir) && !self.prefs.copy {
-                error = Some("测试模式仅允许复制外部文件".to_owned());
-                continue;
-            }
-            match self.library.collect(
-                &path,
-                tag.as_deref(),
-                self.prefs.copy,
-                self.prefs.subfolders,
-            ) {
-                Ok(_) => {
-                    ok += 1;
-                    self.watch_restored(&path);
-                }
-                Err(e) => error = Some(e),
-            }
-        }
-        self.refresh();
-        if let Some(e) = error {
-            self.notify(format!("成功 {ok}/{n} · {e}"))
-        } else if n != 0 {
-            self.notify(format!("已收纳 {ok} 个项目"))
-        }
+        self.start_transfer(
+            paths,
+            organize::Operation::Collect {
+                tag,
+                copy: self.prefs.copy,
+                subfolders: self.prefs.subfolders,
+            },
+        );
     }
-    fn reload_files(&mut self) {
+    pub(super) fn reload_files(&mut self) {
         self.directory = None;
         self.listed = None;
         self.search.invalidate();
         self.refresh();
     }
-    fn allowed_path(&self, p: &Path) -> bool {
+    pub(super) fn allowed_path(&self, p: &Path) -> bool {
         !self.sandbox
             || matches!((fs::canonicalize(p),fs::canonicalize(&self.dir)),(Ok(path),Ok(root)) if path.starts_with(&root))
     }
@@ -463,6 +405,9 @@ impl App {
     }
     pub fn file_action(&mut self, act: files::Action) {
         use files::Action::*;
+        if self.transfer.is_some() {
+            return;
+        }
         match act {
             Close => self.close_panel(),
             NewFolder => self.begin_new_folder(),
@@ -506,14 +451,7 @@ impl App {
                     self.notify(e)
                 }
             }
-            Restore(path) => match self.library.restore(&path) {
-                Ok(p) => {
-                    self.watch_restored(&p);
-                    self.notify(format!("已还原到 {}", p.display()));
-                    self.refresh()
-                }
-                Err(e) => self.notify(e),
-            },
+            Restore(path) => self.start_transfer(vec![path], organize::Operation::Restore),
             Forget(path) => {
                 let msg = format!(
                     "{} 将保留在磁盘上。移除记录后，将无法通过本程序还原到原位置。",
@@ -550,34 +488,7 @@ impl App {
                     Err(e) => self.notify(e),
                 }
             }
-            Move(paths, dir) => {
-                if !self.allowed_path(&dir) {
-                    return;
-                }
-                if let Err(e) = self.check_files(&paths) {
-                    self.notify(e);
-                    return;
-                }
-                let mut moved = 0;
-                let mut error = None;
-                for p in &paths {
-                    match self.library.move_to(p, &dir) {
-                        Ok(dest) => {
-                            moved += 1;
-                            self.watch_restored(&dest);
-                        }
-                        Err(e) => {
-                            error.get_or_insert_with(|| format!("{} · {e}", leaf(p)));
-                        }
-                    }
-                }
-                self.reload_files();
-                self.notify(if let Some(e) = error {
-                    format!("已移动 {moved} / {} 项 · {e}", paths.len())
-                } else {
-                    format!("已移动 {moved} 项到 {}", dir.display())
-                });
-            }
+            Move(paths, dir) => self.start_transfer(paths, organize::Operation::Move(dir)),
             Recycle(paths) => {
                 if let Err(e) = self.check_files(&paths) {
                     self.notify(e);
@@ -618,7 +529,7 @@ impl App {
                 self.files.invalidate_previews();
                 self.library.refresh();
                 if self.view == View::Search {
-                    self.start_search()
+                    self.search.invalidate();
                 }
                 self.refresh()
             }
@@ -629,9 +540,8 @@ impl App {
         let tag = idx
             .map(|n| self.library.tags[n].clone())
             .unwrap_or_else(|| Tag {
-                name: String::new(),
                 color: [99, 102, 241],
-                extensions: vec![],
+                ..Tag::default()
             });
         self.editor = Some(Editor {
             idx,
@@ -760,6 +670,7 @@ impl App {
                 name: ed.name.trim().to_owned(),
                 color: ed.color,
                 extensions,
+                ..Tag::default()
             };
             match self.library.set_tag(ed.idx, Some(tag)) {
                 Ok(()) => {
@@ -850,14 +761,13 @@ impl App {
             false,
             185,
         );
-        let fallback = scan.changes.iter().any(|row| row.unmatched)
-            && !self.library.tags.iter().any(|t| t.name == "待处理");
-        let hint = if fallback {
-            "应用未匹配项时会补建「待处理」标签。"
-        } else {
-            "未匹配的文件归入「待处理」。重复后缀优先自建标签，同类按左侧顺序。"
+        let hint = match Tag::pending_name(&self.library.tags) {
+            Some(name) => {
+                format!("未匹配的文件归入「{name}」。重复后缀优先自建标签，同类按左侧顺序。")
+            }
+            None => "应用未匹配项时会补建「待处理」标签。".to_owned(),
         };
-        left_text(&p, pos2(x, y + 82.), hint, 11.5, false, 163);
+        clip_text(&p, rect(x, y + 72., w, 20.), &hint, 11.5, false, gray(163));
         let head = rect(x, y + 103., w, 36.);
         let old = x + w * 0.505;
         let new = x + w * 0.769;
@@ -1056,6 +966,7 @@ impl App {
             Unmap(i) => {
                 if i < self.library.mappings.len() {
                     self.library.mappings.remove(i);
+                    self.search.invalidate();
                     self.close_panel();
                     self.persist()
                 }

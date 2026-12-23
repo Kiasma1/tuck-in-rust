@@ -126,9 +126,6 @@ impl App {
         if res.changed() || res.gained_focus() && !self.query.is_empty() {
             self.path.clear();
             if !self.query.trim().is_empty() {
-                if !self.reindex {
-                    self.start_search()
-                }
                 if self.view == View::Search {
                     self.refresh()
                 } else {

@@ -444,7 +444,9 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(15));
             return;
         }
-        if shot.count == frames && self.organize.as_ref().is_some_and(|s| s.busy()) {
+        if shot.count == frames
+            && (self.transfer.is_some() || self.organize.as_ref().is_some_and(|s| s.busy()))
+        {
             ctx.request_repaint();
             return;
         }
@@ -502,6 +504,16 @@ impl App {
         self.save();
     }
     fn escape(&mut self, ctx: &Context) {
+        if let Some(job) = &self.transfer {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                job.stop();
+            }
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.notify("请先停止传输，等待当前项目完成后再退出");
+            }
+            return;
+        }
         if self.new_folder.is_some() {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.new_folder = None;
@@ -609,6 +621,7 @@ impl App {
         }
     }
     fn check_data(&mut self) {
+        self.poll_transfer();
         if let Some((folder, rx)) = &self.directory {
             match rx.try_recv() {
                 Ok(items) => {
@@ -629,6 +642,7 @@ impl App {
             if self.shot.is_none() {
                 self.watch_tick();
                 if self.show
+                    && self.transfer.is_none()
                     && self.view != View::None
                     && self.view != View::Calendar
                     && !self.files.active()
@@ -691,14 +705,16 @@ impl App {
         self.collect_paths(drops, target);
     }
     fn paint(&mut self, ctx: &Context, ui: &mut Ui, s: Rect, p: Pos2) {
-        let modal = self.tag_scan.is_some()
+        let dialog = self.tag_scan.is_some()
             || self.settings
             || self.editor.is_some()
             || self.organize.is_some()
             || self.recycling.is_some()
             || self.new_folder.is_some();
         let (drawer, bub) = self.dimensions(s);
-        let mut input = modal || self.files.active();
+        // A transfer owns the library, not the entire Windows desktop.
+        let modal = dialog || self.transfer.is_some();
+        let mut input = dialog || self.files.active();
         let mut inside = input;
         if self.amount > 0.001 {
             let mut child = ui.new_child(UiBuilder::new().id_salt("primary").max_rect(s));
@@ -738,6 +754,7 @@ impl App {
                 }
             }
             if !modal
+                && self.transfer.is_none()
                 && self.new_folder.is_none()
                 && !self.files.active()
                 && (drawer.contains(p) || self.view != View::None && bub.contains(p))
@@ -780,12 +797,8 @@ impl App {
             self.tag_scan_ui(ui, s);
         }
         let mut reminding = false;
-        if self.prefs.calendar
-            && self.organize.is_none()
-            && self.tag_scan.is_none()
-            && self.new_folder.is_none()
-        {
-            if let Some((toast, view)) = self.calendar.reminder(ui, s) {
+        if self.prefs.calendar {
+            if let Some((toast, view)) = self.calendar.reminder(ui, s, modal) {
                 reminding = true;
                 input |= toast.contains(p);
                 inside |= toast.contains(p);
@@ -797,6 +810,11 @@ impl App {
                 }
             }
         }
+        if let Some(job) = &self.transfer {
+            let over = job.show(ui, s, p);
+            input |= over;
+            inside |= over;
+        }
         if let Some((msg, time)) = &self.info {
             if time.elapsed().as_secs_f32() < 3.6 {
                 let gal = ui.painter().layout(
@@ -806,7 +824,10 @@ impl App {
                     s.width().min(550.) - 40.,
                 );
                 let r = Rect::from_center_size(
-                    pos2(s.center().x, s.bottom() - 58.),
+                    pos2(
+                        s.center().x,
+                        s.bottom() - if self.transfer.is_some() { 156. } else { 58. },
+                    ),
                     gal.size() + vec2(32., 22.),
                 );
                 panel(ui.painter(), r, 13, gray(43), 52);

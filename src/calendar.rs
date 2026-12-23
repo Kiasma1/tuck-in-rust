@@ -165,7 +165,7 @@ pub struct Calendar {
     read_only: bool,
     queue: VecDeque<Todo>,
     shown: Option<(u64, f64)>,
-    last_check: i64,
+    last_check: Option<NaiveDateTime>,
     demo_mode: bool,
 }
 
@@ -200,7 +200,7 @@ impl Calendar {
             error,
             queue: VecDeque::new(),
             shown: None,
-            last_check: -1,
+            last_check: None,
             demo_mode: false,
         }
     }
@@ -221,7 +221,7 @@ impl Calendar {
         .err()
         .map(|e| format!("日历未保存：{e}"))
         .unwrap_or_default();
-        self.last_check = -1;
+        self.last_check = None;
     }
 
     pub fn today_pending(&self) -> usize {
@@ -888,14 +888,26 @@ impl Calendar {
         }
     }
 
-    pub fn reminder(&mut self, ui: &mut Ui, screen: Rect) -> Option<(Rect, bool)> {
-        let now = Local::now();
-        if self.last_check != now.timestamp() / 10 {
-            self.last_check = now.timestamp() / 10;
-            self.enqueue_due(now.naive_local());
+    fn poll_reminder(&mut self, now: NaiveDateTime, modal: bool) -> Option<&Todo> {
+        if self.last_check.is_none_or(|last| {
+            now < last || now - last >= TimeDelta::seconds(10) || last.date() != now.date()
+        }) {
+            // A native file dialog can block every frame across midnight. Finish
+            // the last observed day without replaying old tasks on startup.
+            if let Some(last) = self.last_check.filter(|last| last.date() < now.date()) {
+                self.enqueue_due(last.date().and_hms_opt(23, 59, 59).unwrap());
+            }
+            self.enqueue_due(now);
+            self.last_check = Some(now);
         }
+        // Only the explicit reminder test should appear over Settings.
+        self.queue.front().filter(|todo| !modal || todo.id == 0)
+    }
+
+    pub fn reminder(&mut self, ui: &mut Ui, screen: Rect, modal: bool) -> Option<(Rect, bool)> {
+        let now = Local::now().naive_local();
         ui.ctx().request_repaint_after(Duration::from_secs(10));
-        let todo = self.queue.front()?.clone();
+        let todo = self.poll_reminder(now, modal)?.clone();
         let stamp = ui.input(|i| i.time);
         if self.shown.map(|s| s.0) != Some(todo.id) {
             self.shown = Some((todo.id, stamp));
@@ -1032,7 +1044,7 @@ impl Calendar {
                     t.done = true;
                 }
                 if snooze.clicked() {
-                    t.snooze(now.naive_local());
+                    t.snooze(now);
                 }
                 self.save();
             }
@@ -1291,6 +1303,45 @@ mod tests {
             assert_eq!(cal.queue.len(), 1);
         });
     }
+    #[test]
+    fn reminders_queue_once_behind_a_dialog_across_midnight() {
+        crate::library::tests::fixture(|dir| {
+            let mut cal = Calendar::load(dir);
+            cal.add("2026-12-31".into(), "年末".into(), "23:59".into());
+            cal.add("2027-01-01".into(), "元旦".into(), "00:00".into());
+            let before: NaiveDateTime = "2026-12-31T23:58:00".parse().unwrap();
+            assert!(cal.poll_reminder(before, true).is_none());
+            assert!(cal.queue.is_empty());
+            assert!(cal
+                .poll_reminder(before + TimeDelta::minutes(1), true)
+                .is_none());
+            assert_eq!(cal.queue.len(), 1);
+            let after = before + TimeDelta::minutes(3);
+            assert!(cal.poll_reminder(after, true).is_none());
+            assert_eq!(cal.queue.len(), 2);
+            assert_eq!(cal.poll_reminder(after, false).unwrap().text, "年末");
+            assert!(!cal.todos[0].notified);
+            cal.queue.pop_front();
+            assert_eq!(cal.poll_reminder(after, false).unwrap().text, "元旦");
+            cal.test_reminder();
+            assert_eq!(cal.poll_reminder(after, true).unwrap().id, 0);
+        });
+    }
+
+    #[test]
+    fn native_dialog_can_skip_the_last_minute_but_startup_skips_stale_days() {
+        crate::library::tests::fixture(|dir| {
+            let mut cal = Calendar::load(dir);
+            cal.add("2026-12-30".into(), "旧任务".into(), "12:30".into());
+            cal.add("2026-12-31".into(), "年末".into(), "23:59".into());
+            let before = "2026-12-31T23:58:00".parse().unwrap();
+            let after = "2027-01-01T00:01:00".parse().unwrap();
+            assert!(cal.poll_reminder(before, false).is_none());
+            assert_eq!(cal.poll_reminder(after, false).unwrap().text, "年末");
+            assert_eq!(cal.queue.len(), 1);
+        });
+    }
+
     #[test]
     fn monday_first_leap_year_and_lunar_labels() {
         let grid = month_grid(NaiveDate::from_ymd_opt(2024, 2, 1).unwrap());

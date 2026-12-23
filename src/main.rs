@@ -192,7 +192,6 @@ struct App {
     view: View,
     items: Vec<Item>,
     path: Vec<PathBuf>,
-    reindex: bool,
     show: bool,
     anim_at: Instant,
     anim_from: f32,
@@ -214,6 +213,7 @@ struct App {
     editor: Option<Editor>,
     tag_scan: Option<library::TagScan>,
     organize: Option<organize::Sheet>,
+    transfer: Option<organize::Transfer>,
     info: Option<(String, Instant)>,
     last_poll: Instant,
     watch: Watch,
@@ -379,7 +379,6 @@ fn main() -> eframe::Result {
                 view: View::None,
                 items: vec![],
                 path: vec![],
-                reindex: false,
                 show: shown,
                 anim_at: now,
                 anim_from: 0.,
@@ -401,6 +400,7 @@ fn main() -> eframe::Result {
                 editor: None,
                 tag_scan: None,
                 organize: None,
+                transfer: None,
                 info,
                 last_poll: now,
                 watch: Watch::default(),
@@ -648,6 +648,8 @@ impl App {
         let lib = &self.library;
         self.items = match self.view {
             View::Search => {
+                self.search
+                    .ensure_current(self.sandbox.then_some(self.dir.as_path()), &lib.mappings);
                 let accepts = search::matcher(&self.query, &self.filter);
                 let mut v: Vec<_> = lib
                     .items
@@ -710,16 +712,13 @@ impl App {
             _ => String::new(),
         }
     }
-    fn start_search(&mut self) {
-        let roots = if self.sandbox {
-            vec![self.dir.clone()]
-        } else {
-            vec![]
-        };
-        self.search.start(roots);
-        self.reindex = true;
-    }
     fn command(&mut self, ctx: &Context, n: u32) {
+        if self.transfer.is_some() && !matches!(n, 1..=3) {
+            if n == 11 {
+                self.notify("请先停止传输，等待当前项目完成后再退出");
+            }
+            return;
+        }
         if let Some(sheet) = self.organize.as_ref() {
             if sheet.busy() {
                 if n == 11 {

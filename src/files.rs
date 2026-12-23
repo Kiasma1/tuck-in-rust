@@ -38,6 +38,8 @@ enum Mode {
     Small,
     List,
 }
+const GROUP_DELETE_HINT: &str = "请在列表中单独选择快捷方式删除";
+
 struct Menu {
     at: Pos2,
     file: Option<Item>,
@@ -99,6 +101,7 @@ pub struct Files {
     query: String,
     status: String,
     selected: HashSet<PathBuf>,
+    selected_groups: usize,
     anchor: Option<PathBuf>,
     mark: Option<(Pos2, HashSet<PathBuf>)>,
     drag_paths: Vec<PathBuf>,
@@ -388,6 +391,51 @@ fn photo(p: &Painter, r: Rect, t: &TextureHandle, cover: bool) {
     };
     p.image(t.id(), dest, uv, Color32::WHITE);
 }
+#[cfg(windows)]
+fn playback_time(data: &crate::preview::media::FrameData) -> String {
+    let seconds = |t: i64| format!("{}:{:02}", t / 600000000, t / 10000000 % 60);
+    format!("{} / {}", seconds(data.position), seconds(data.duration))
+}
+
+#[cfg(windows)]
+fn timeline(
+    ui: &Ui,
+    p: &Painter,
+    media: &crate::preview::media::Playback,
+    track: Rect,
+    id: Id,
+    compact: bool,
+) {
+    let data = &media.data;
+    let (pad, radius, bg, fg) = if compact {
+        (4., 2, 99, 238)
+    } else {
+        (5., 3, 68, 207)
+    };
+    let hit = ui.interact(track.expand(pad), id, Sense::click_and_drag());
+    let mut fraction = (data.position as f32 / data.duration.max(1) as f32).clamp(0., 1.);
+    if data.duration > 0
+        && track.width() > 0.
+        && (hit.clicked() || hit.dragged() || hit.drag_stopped())
+    {
+        if let Some(at) = hit.interact_pointer_pos() {
+            fraction = ((at.x - track.left()) / track.width()).clamp(0., 1.);
+            media.send(crate::preview::media::Cmd::Seek(fraction));
+        }
+    }
+    p.rect_filled(track, radius, gray(bg));
+    p.rect_filled(
+        rect(
+            track.left(),
+            track.top(),
+            track.width() * fraction,
+            track.height(),
+        ),
+        radius,
+        gray(fg),
+    );
+}
+
 fn thumbnail(p: &Painter, r: Rect, item: &Item, data: Option<&Content>, large: bool) {
     let p = &p.with_clip_rect(r);
     let mid = r.center();
@@ -630,6 +678,7 @@ impl Files {
         self.signature.clear();
         self.order = FileOrder::default();
         self.selected.clear();
+        self.selected_groups = 0;
         self.anchor = None;
         self.filter = 0;
     }
@@ -676,6 +725,19 @@ impl Files {
             self.selected.insert(p.clone());
         }
     }
+    fn count_groups(&self, tiles: &groups::Tiles<'_>) -> usize {
+        tiles.keys().filter(|p| self.selected.contains(*p)).count()
+    }
+
+    // A tile's path belongs to its first member. Never delete that member,
+    // expand the group, or silently drop the group from a mixed selection.
+    fn recycle_count(&self, tiles: &groups::Tiles<'_>, clicked: Option<&PathBuf>) -> Option<usize> {
+        if let Some(path) = clicked.filter(|path| !self.selected.contains(*path)) {
+            return (!tiles.contains_key(path)).then_some(1);
+        }
+        (!self.selected.is_empty() && self.count_groups(tiles) == 0).then_some(self.selected.len())
+    }
+
     fn show_menu(&mut self, file: &Item, at: Pos2, tags: bool) {
         self.menu = Some(Menu {
             file: Some(file.clone()),
@@ -977,9 +1039,7 @@ impl Files {
                         false,
                     );
                 } else {
-                    let seconds = |t: i64| format!("{}:{:02}", t / 600000000, t / 10000000 % 60);
-                    let stamp =
-                        format!("{} / {}", seconds(state.position), seconds(state.duration));
+                    let stamp = playback_time(state);
                     let size = width(&p, &stamp, 9., false);
                     let range = rect(
                         thumb.left() + 8.,
@@ -987,27 +1047,15 @@ impl Files {
                         (thumb.width() - size - 25.).max(12.),
                         3.,
                     );
-                    let fraction =
-                        (state.position as f32 / state.duration.max(1) as f32).clamp(0., 1.);
-                    p.rect_filled(range, 2, gray(99));
-                    p.rect_filled(
-                        rect(range.left(), range.top(), range.width() * fraction, 3.),
-                        2,
-                        gray(238),
+                    timeline(
+                        ui,
+                        &p,
+                        media,
+                        range,
+                        ui.id().with(("card-seek", &item.path)),
+                        true,
                     );
                     text(&p, range.right() + 8., base, stamp, 9., gray(238), false);
-                    let seek = ui.interact(
-                        range.expand(4.),
-                        ui.id().with(("card-seek", &item.path)),
-                        Sense::click_and_drag(),
-                    );
-                    if seek.clicked() || seek.dragged() {
-                        if let Some(a) = seek.interact_pointer_pos() {
-                            media.send(Cmd::Seek(
-                                ((a.x - range.left()) / range.width()).clamp(0., 1.),
-                            ));
-                        }
-                    }
                 }
             }
         }
@@ -1384,6 +1432,12 @@ impl Files {
         } else {
             groups::Tiles::new()
         };
+        // Switching to list view or reordering the group must not replace a
+        // selected tile with its first shortcut or leave a partial selection.
+        if self.selected_groups != 0 && self.count_groups(&tiles) < self.selected_groups {
+            self.selected.clear();
+            self.menu = None;
+        }
         if self.selected.len() == 1 {
             self.selected
                 .retain(|p| sorted.iter().any(|i| i.path == *p));
@@ -1502,10 +1556,8 @@ impl Files {
         let key = |k| enabled && ui.input(|i| i.key_pressed(k));
         if enabled
             && !was_dragging
-            && !self.selected.is_empty()
             && !ui.ctx().wants_keyboard_input()
             && mods.is_none()
-            && !self.selected.iter().any(|p| tiles.contains_key(p))
             && ui.input(|i| {
                 i.events.iter().any(|e| {
                     matches!(
@@ -1519,8 +1571,9 @@ impl Files {
                     )
                 })
             })
+            && self.recycle_count(&tiles, None).is_some()
         {
-            self.action = Some(Action::Recycle(groups::expand(&self.selected, &tiles)));
+            self.action = Some(Action::Recycle(self.selected.iter().cloned().collect()));
         }
         let mut scroll = None;
         if !sorted.is_empty() {
@@ -1883,6 +1936,7 @@ impl Files {
         line(p, pos2(r.left(), footer), pos2(r.right(), footer), gray(44));
         let x = r.left() + 16.;
         let y = footer + 17.;
+        self.selected_groups = self.count_groups(&tiles);
         if let Some(message) = &self.groups.error {
             clipped(
                 p,
@@ -1912,6 +1966,16 @@ impl Files {
                     self.show_menu(item, pos2(x + 170., y), true);
                 }
             }
+            if self.selected_groups > 0 {
+                clipped(
+                    p,
+                    rect(x + 286., y - 9., r.width() - 318., 18.),
+                    GROUP_DELETE_HINT,
+                    11.,
+                    gray(183),
+                    false,
+                );
+            }
         } else {
             let mode = if search {
                 String::new()
@@ -1924,6 +1988,8 @@ impl Files {
             };
             let hint = tr(if search {
                 "↑↓ 选择 · 回车打开 · 空格快速预览 · 拖动任意行直接拖入微信 / 桌面 / 软件"
+            } else if self.selected_groups > 0 {
+                GROUP_DELETE_HINT
             } else if grouping {
                 "空白处拖动可框选多个 · 拖到另一应用中间合并分组 · 拖到左侧标签跨分类移动 · 双击启动"
             } else {
@@ -2145,23 +2211,25 @@ impl Files {
                                 }
                             }
                             ui.separator();
-                            let multi = self.selected.len() > 1 && self.selected.contains(&path);
-                            let label = if multi {
-                                format!("删除 {} 项到回收站…", self.selected.len())
-                            } else {
-                                "删除到回收站…   Del".into()
-                            };
-                            if row(ui, &label, None, true) {
-                                self.action = Some(Action::Recycle(if multi {
-                                    self.selected
-                                        .iter()
-                                        .filter(|p| !tiles.contains_key(*p))
-                                        .cloned()
-                                        .collect()
+                            if let Some(count) = self.recycle_count(tiles, Some(&path)) {
+                                let label = if count > 1 {
+                                    format!("删除 {count} 项到回收站…")
                                 } else {
-                                    vec![path.clone()]
-                                }));
-                                close = true;
+                                    "删除到回收站…   Del".into()
+                                };
+                                if row(ui, &label, None, true) {
+                                    self.action = Some(Action::Recycle(if count > 1 {
+                                        self.selected.iter().cloned().collect()
+                                    } else {
+                                        vec![path]
+                                    }));
+                                    close = true;
+                                }
+                            } else {
+                                ui.add_enabled(
+                                    false,
+                                    Label::new(RichText::new(GROUP_DELETE_HINT).size(11.)),
+                                );
                             }
                         }
                     });
@@ -2320,32 +2388,11 @@ impl Files {
                             media.send(Cmd::Toggle);
                         }
                         let track = rect(inner.left() + 80., bar_y - 3., inner.width() - 203., 6.);
-                        let res = ui.interact(
-                            track.expand(5.),
-                            Id::new("media-timeline"),
-                            Sense::click_and_drag(),
-                        );
-                        let amount =
-                            (data.position as f32 / data.duration.max(1) as f32).clamp(0., 1.);
-                        p.rect_filled(track, 3, gray(68));
-                        p.rect_filled(
-                            rect(track.left(), track.top(), track.width() * amount, 6.),
-                            3,
-                            gray(207),
-                        );
-                        if (res.clicked() || res.dragged()) && data.duration > 0 {
-                            if let Some(at) = res.interact_pointer_pos() {
-                                media.send(Cmd::Seek(
-                                    ((at.x - track.left()) / track.width()).clamp(0., 1.),
-                                ));
-                            }
-                        }
-                        let seconds =
-                            |t: i64| format!("{}:{:02}", t / 600000000, t / 10000000 % 60);
+                        timeline(ui, p, media, track, Id::new("media-timeline"), false);
                         center(
                             p,
                             pos2(inner.right() - 57., bar_y),
-                            format!("{} / {}", seconds(data.position), seconds(data.duration)),
+                            playback_time(data),
                             11.,
                             gray(183),
                             false,
@@ -2583,6 +2630,59 @@ mod tests {
     }
 
     #[test]
+    fn mixed_group_selection_cannot_delete_only_some_shortcuts() {
+        crate::library::tests::fixture(|dir| {
+            let items = ["a.lnk", "b.lnk", "c.lnk", "d.lnk"].map(|name| Item {
+                path: dir.join(name),
+                ..Default::default()
+            });
+            let mut files = Files {
+                sort: Some((0, false)),
+                ..Default::default()
+            };
+            files.set_dir(dir);
+            let [a, b, c, d] = items.each_ref().map(|item| &item.path);
+            assert!(files.groups.merge(a, std::slice::from_ref(b)));
+            let tiles = files.groups.fold(&mut items.iter().collect());
+            panel_key(&mut files, &items, false, true, Key::ArrowDown);
+            assert!(files.selected.contains(a));
+            assert_eq!(files.recycle_count(&tiles, None), None);
+            files.selected.insert(c.clone());
+            assert_eq!(files.recycle_count(&tiles, Some(c)), None);
+            assert!(panel_key(&mut files, &items, false, true, Key::Delete).is_none());
+            assert_eq!(files.selected.len(), 2);
+            // The ellipsis on an unrelated file still acts on that file alone.
+            assert_eq!(files.recycle_count(&tiles, Some(d)), Some(1));
+            let click_delete = |files: &mut Files| {
+                click_menu(
+                    &Context::default(),
+                    files,
+                    &items[2],
+                    MenuPage::Actions,
+                    &tiles,
+                    249.,
+                )
+            };
+            assert!(click_delete(&mut files).is_none());
+            files.menu = None;
+            files.mode = Mode::List;
+            assert!(panel_key(&mut files, &items, false, true, Key::Delete).is_none());
+            assert!(files.selected.is_empty());
+            files.mode = Mode::Small;
+            files.selected.extend([c.clone(), d.clone()]);
+            assert_eq!(files.recycle_count(&tiles, Some(c)), Some(2));
+            assert!(matches!(
+                click_delete(&mut files),
+                Some(Action::Recycle(paths)) if paths.len() == 2 && paths.contains(c) && paths.contains(d)
+            ));
+            assert!(matches!(
+                panel_key(&mut files, &items, false, true, Key::Delete),
+                Some(Action::Recycle(paths)) if paths.len() == 2 && paths.contains(c) && paths.contains(d)
+            ));
+        });
+    }
+
+    #[test]
     fn disabled_panel_leaves_keys_to_the_dialog() {
         let items = ["a.lnk", "b.lnk"].map(|name| Item {
             path: name.into(),
@@ -2653,42 +2753,61 @@ mod tests {
         ));
     }
 
+    fn click_menu(
+        ctx: &Context,
+        files: &mut Files,
+        entry: &Item,
+        page: MenuPage,
+        tiles: &groups::Tiles<'_>,
+        y: f32,
+    ) -> Option<Action> {
+        let origin = pos2(100., 100.);
+        let bounds = rect(0., 0., 780., 600.);
+        files.menu = Some(Menu {
+            at: origin,
+            file: Some(entry.clone()),
+            page,
+        });
+        let cursor = origin + vec2(80., y);
+        let mut frame = |events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(bounds),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        files.popup(ui, bounds, &[], false, tiles, &HashMap::new());
+                    });
+                },
+            );
+        };
+        frame(vec![Event::PointerMoved(cursor)]);
+        frame(vec![]);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton {
+                pos: cursor,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        files.action.take()
+    }
+
     #[test]
     fn color_menu_marks_selection_and_can_clear_it() {
         fn click_swatch(ctx: &Context, files: &mut Files, entry: &Item, row: usize) -> Action {
-            let origin = pos2(100., 100.);
-            let bounds = rect(0., 0., 780., 600.);
-            files.menu = Some(Menu {
-                at: origin,
-                file: Some(entry.clone()),
-                page: MenuPage::FileColors,
-            });
-            let cursor = origin + vec2(80., 19. + 27. * row as f32);
-            let mut frame = |events| {
-                let _ = ctx.run(
-                    RawInput {
-                        screen_rect: Some(bounds),
-                        events,
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        CentralPanel::default().show(ctx, |ui| {
-                            files.popup(ui, bounds, &[], false, &HashMap::new(), &HashMap::new());
-                        });
-                    },
-                );
-            };
-            frame(vec![Event::PointerMoved(cursor)]);
-            frame(vec![]);
-            for pressed in [true, false] {
-                frame(vec![Event::PointerButton {
-                    pos: cursor,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                }]);
-            }
-            files.action.take().expect("color menu action")
+            click_menu(
+                ctx,
+                files,
+                entry,
+                MenuPage::FileColors,
+                &HashMap::new(),
+                19. + 27. * row as f32,
+            )
+            .expect("color menu action")
         }
 
         let ctx = Context::default();

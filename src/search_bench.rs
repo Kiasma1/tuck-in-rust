@@ -81,7 +81,7 @@ fn bench_search() {
             let result = search.query(q, "全部");
             assert_eq!(result.len(), count, "{label}");
             measure(label, 31, || {
-                search.invalidate();
+                search.previous.take();
                 let actual = search.query(black_box(q), "全部");
                 assert!(actual
                     .iter()

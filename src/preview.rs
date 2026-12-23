@@ -185,21 +185,10 @@ fn thumbnail_kind(key: &Key) -> Option<Kind> {
     let suffix = ext(&key.path);
     if matches!(suffix.as_str(), "html" | "htm") {
         Some(Kind::Web)
-    } else if matches!(
-        suffix.as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "bmp"
-            | "webp"
-            | "gif"
-            | "tif"
-            | "tiff"
-            | "ico"
-            | "heic"
-            | "avif"
-            | "svg"
-    ) {
+    } else if crate::library::IMAGES
+        .split_ascii_whitespace()
+        .any(|ext| ext == suffix)
+    {
         Some(Kind::Photo)
     } else {
         None
@@ -809,18 +798,13 @@ fn decode(key: &Key, size: u64) -> Option<Decoded> {
                 .read_to_end(&mut buf)
                 .ok()?;
             let mut s = plain(&buf);
-            if size > cap {
-                s.push_str("\n…");
-            }
             if suffix == "csv" || suffix == "tsv" {
                 let sep = if suffix == "tsv" { '\t' } else { ',' };
-                Content::Sheet(
-                    s.lines()
-                        .take(if big { 800 } else { 6 })
-                        .map(|l| csv_line(l, sep))
-                        .collect(),
-                )
+                Content::Sheet(csv_rows(&s, sep, if big { 800 } else { 6 }, size > cap))
             } else {
+                if size > cap {
+                    s.push_str("\n…");
+                }
                 Content::Text(s)
             }
         }
@@ -864,27 +848,52 @@ fn plain(buf: &[u8]) -> String {
         String::from_utf8_lossy(buf.strip_prefix(&[239, 187, 191]).unwrap_or(buf)).into_owned()
     }
 }
-fn csv_line(line: &str, sep: char) -> Vec<String> {
-    let mut chars = line.chars().peekable();
-    let (mut field, mut row, mut inside) = (String::new(), Vec::new(), false);
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if inside && chars.peek() == Some(&'"') => {
-                field.push('"');
-                chars.next();
-            }
-            '"' => inside = !inside,
-            _ if !inside && c == sep => {
-                row.push(std::mem::take(&mut field));
-                if row.len() == 64 {
-                    return row;
+const MAX_COLUMNS: usize = 64;
+
+fn csv_rows(text: &str, sep: char, limit: usize, truncated: bool) -> Vec<Vec<String>> {
+    let mut chars = text.chars().peekable();
+    let mut rows = Vec::new();
+    while chars.peek().is_some() && rows.len() < limit {
+        let mut row = Vec::new();
+        loop {
+            let mut field = String::new();
+            let mut quoted = chars.next_if_eq(&'"').is_some();
+            let end = loop {
+                match chars.next() {
+                    Some('"') if quoted => {
+                        if chars.next_if_eq(&'"').is_some() {
+                            field.push('"');
+                        } else {
+                            quoted = false;
+                        }
+                    }
+                    Some(c) if !quoted && c == sep => break false,
+                    Some('\r') if !quoted => {
+                        chars.next_if_eq(&'\n');
+                        break true;
+                    }
+                    Some('\n') if !quoted => break true,
+                    Some(c) => field.push(c),
+                    // The byte limit may cut through a quoted field, even
+                    // when the input happens to end in a newline.
+                    None if truncated => {
+                        rows.push(vec!["…".into()]);
+                        return rows;
+                    }
+                    None => break true,
                 }
+            };
+            // Read past omitted fields to find the true record boundary.
+            if row.len() < MAX_COLUMNS {
+                row.push(field);
             }
-            _ => field.push(c),
+            if end {
+                rows.push(row);
+                break;
+            }
         }
     }
-    row.push(field);
-    row
+    rows
 }
 fn raster<R: std::io::BufRead + std::io::Seek>(
     stream: R,
@@ -1024,50 +1033,62 @@ fn xml_rows(xml: &str, table: &[String], names: bool, max_rows: usize) -> Vec<Ve
     let mut reader = Reader::from_str(xml);
     let (mut rows, mut row, mut val) = (Vec::new(), Vec::new(), String::new());
     let (mut read, mut shared, mut budget) = (false, false, 512usize << 10);
+    // A cell can omit its coordinate and follow the previous one, including
+    // when that previous cell was outside our preview.
+    let mut column = 0;
     while let Ok(e) = reader.read_event() {
         match e {
-            Event::Start(t) => match t.local_name().as_ref() {
-                b"c" => {
-                    shared = false;
-                    val.clear();
-                    for a in t.attributes().flatten() {
-                        if a.key.as_ref() == b"t" {
-                            shared = a.value.as_ref() == b"s"
-                        }
-                        if a.key.as_ref() == b"r" {
-                            let col = a
-                                .value
-                                .iter()
-                                .copied()
-                                .take_while(u8::is_ascii_uppercase)
-                                .take(3)
-                                .fold(0usize, |x, b| x * 26 + (b - b'A' + 1) as usize);
-                            if col > 0 && col <= 64 && row.len() < col - 1 {
-                                row.resize(col - 1, String::new());
-                            }
-                        }
+            Event::Start(ref t) | Event::Empty(ref t) if t.local_name().as_ref() == b"c" => {
+                shared = false;
+                val.clear();
+                for a in t.attributes().flatten() {
+                    if a.key.as_ref() == b"t" {
+                        shared = a.value.as_ref() == b"s"
+                    }
+                    if a.key.as_ref() == b"r" {
+                        let col = a
+                            .value
+                            .iter()
+                            .map(u8::to_ascii_uppercase)
+                            .take_while(u8::is_ascii_uppercase)
+                            .take(3)
+                            .fold(0usize, |x, b| x * 26 + (b - b'A' + 1) as usize);
+                        column = col.checked_sub(1).unwrap_or(MAX_COLUMNS);
                     }
                 }
-                b"v" | b"t" => read = true,
-                _ => (),
-            },
+                if matches!(e, Event::Empty(_)) {
+                    column += 1;
+                }
+            }
+            Event::Start(t) => read = matches!(t.local_name().as_ref(), b"v" | b"t"),
+            Event::Empty(t) if names && t.local_name().as_ref() == b"si" => {
+                rows.push(vec![String::new()]);
+            }
             Event::End(t) => {
                 read = false;
                 let tag = t.local_name();
                 if tag.as_ref() == b"c" || names && tag.as_ref() == b"si" {
-                    if shared {
-                        if let Some(s) = val.parse::<usize>().ok().and_then(|v| table.get(v)) {
-                            val = s.clone();
+                    if column < MAX_COLUMNS {
+                        if shared {
+                            val = val
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|v| table.get(v))
+                                .cloned()
+                                .unwrap_or_else(|| "（文本不可用）".into());
                         }
-                    }
-                    if row.len() < 64 {
                         budget = budget.saturating_sub(val.len() + 16);
-                        row.push(std::mem::take(&mut val));
+                        if row.len() <= column {
+                            row.resize_with(column + 1, String::new);
+                        }
+                        row[column] = std::mem::take(&mut val);
                     }
                     val.clear();
+                    column += 1;
                 }
                 if tag.as_ref() == b"row" || names && tag.as_ref() == b"si" {
                     rows.push(std::mem::take(&mut row));
+                    column = 0;
                 }
             }
             Event::Eof => break,
@@ -1226,10 +1247,50 @@ pub mod media {
             },
         },
     };
+    #[derive(Debug, PartialEq)]
     pub enum Cmd {
         Toggle,
         Seek(f32),
     }
+
+    // Keep the most recent seek in each drag, preserving the order of
+    // play/pause clicks relative to the seeks on either side.
+    #[derive(Default)]
+    struct Commands(Mutex<VecDeque<Cmd>>);
+
+    impl Commands {
+        fn push(&self, cmd: Cmd) {
+            let mut pending = self.0.lock().unwrap();
+            if matches!(cmd, Cmd::Seek(_)) && matches!(pending.back(), Some(Cmd::Seek(_))) {
+                pending.pop_back();
+            }
+            pending.push_back(cmd);
+        }
+        fn pop(&self) -> Option<Cmd> {
+            self.0.lock().unwrap().pop_front()
+        }
+    }
+
+    #[test]
+    fn rapid_seeks_keep_the_last_position_and_each_play_pause_click() {
+        let commands = Commands::default();
+        for i in 0..=1000 {
+            commands.push(Cmd::Seek(i as f32 / 1000.));
+        }
+        commands.push(Cmd::Toggle);
+        for i in (0..=500).rev() {
+            commands.push(Cmd::Seek(i as f32 / 1000.));
+        }
+        commands.push(Cmd::Toggle);
+        commands.push(Cmd::Seek(0.42));
+        assert_eq!(commands.pop(), Some(Cmd::Seek(1.)));
+        assert_eq!(commands.pop(), Some(Cmd::Toggle));
+        assert_eq!(commands.pop(), Some(Cmd::Seek(0.)));
+        assert_eq!(commands.pop(), Some(Cmd::Toggle));
+        assert_eq!(commands.pop(), Some(Cmd::Seek(0.42)));
+        assert_eq!(commands.pop(), None);
+    }
+
     pub struct FrameData {
         pub playing: bool,
         pub position: i64,
@@ -1238,14 +1299,15 @@ pub mod media {
         pub image: Option<ColorImage>,
     }
     pub struct Playback {
-        cmd: SyncSender<Cmd>,
+        cmd: Arc<Commands>,
         frames: Receiver<FrameData>,
         pub data: FrameData,
         pub picture: Option<TextureHandle>,
     }
     impl Playback {
         pub fn start(ctx: &Context, path: PathBuf, video: bool) -> Self {
-            let (cmd, rx) = mpsc::sync_channel(4);
+            let cmd = Arc::new(Commands::default());
+            let rx = Arc::downgrade(&cmd);
             let (tx, frames) = mpsc::sync_channel(1);
             let ctx = ctx.clone();
             std::thread::spawn(move || unsafe {
@@ -1291,7 +1353,7 @@ pub mod media {
             }
         }
         pub fn send(&self, c: Cmd) {
-            let _ = self.cmd.try_send(c);
+            self.cmd.push(c);
         }
     }
     struct Guard(MediaPlayer);
@@ -1305,7 +1367,7 @@ pub mod media {
         ctx: &Context,
         path: &Path,
         video: bool,
-        rx: Receiver<Cmd>,
+        rx: std::sync::Weak<Commands>,
         out: SyncSender<FrameData>,
     ) -> windows::core::Result<()> {
         let wide = HSTRING::from(path.as_os_str());
@@ -1318,12 +1380,14 @@ pub mod media {
         let mut stream = if video { Video::open(&wide).ok() } else { None };
         let mut pos = -1;
         let mut idle = 0;
-        loop {
+        // Dropping the playback panel releases the only strong owner.
+        while let Some(commands) = rx.upgrade() {
+            let cmd = commands.pop();
+            drop(commands);
             let duration = session.NaturalDuration()?.Duration;
-            match rx.try_recv() {
-                Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) => (),
-                Ok(Cmd::Toggle) => {
+            match cmd {
+                None => (),
+                Some(Cmd::Toggle) => {
                     if session.PlaybackState()? == MediaPlaybackState::Playing {
                         player.Pause()?
                     } else {
@@ -1336,7 +1400,7 @@ pub mod media {
                         player.Play()?;
                     }
                 }
-                Ok(Cmd::Seek(f)) => {
+                Some(Cmd::Seek(f)) => {
                     let target = (duration as f64 * f as f64) as i64;
                     session.SetPosition(TimeSpan { Duration: target })?;
                     if let Some(v) = &mut stream {
@@ -1356,7 +1420,7 @@ pub mod media {
             } else {
                 idle = 0;
             }
-            if next != pos || image.is_some() {
+            if cmd.is_some() || next != pos || image.is_some() {
                 if out
                     .send(FrameData {
                         playing,
@@ -1808,6 +1872,18 @@ mod tests {
             assert_eq!(std::fs::metadata(&path).unwrap().len(), item.size);
             let after = wait(&mut cache, Some(before));
             assert_ne!(before, after);
+            // A thumbnail reaches the UI before its disk write completes.
+            // Keep the fixture alive until every worker has released the cache.
+            let disk = Arc::downgrade(cache.scheduler.0.lock().unwrap().disk.as_ref().unwrap());
+            drop(cache);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while disk.strong_count() != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "preview workers did not shut down"
+                );
+                std::thread::yield_now();
+            }
         });
     }
 
@@ -1919,12 +1995,97 @@ mod tests {
     #[test]
     fn unicode_and_quoting() {
         assert_eq!(plain(&[0xff, 0xfe, 0x2d, 0x4e]), "中");
-        assert_eq!(csv_line("a,\"b,c\",\"d\"\"e\"", ','), ["a", "b,c", "d\"e"]);
+        assert_eq!(
+            csv_rows("a,\"b,c\",\"d\"\"e\"", ',', 6, false)[0],
+            ["a", "b,c", "d\"e"]
+        );
         assert_eq!(
             xml_text("<w:p><w:t>甲 &amp; 乙</w:t><w:br/><w:t>二</w:t></w:p>", 120),
             "甲 & 乙\n二\n"
         );
     }
+    #[test]
+    fn image_thumbnail_extensions_follow_the_library() {
+        let mut key = Key {
+            path: PathBuf::new(),
+            stamp: 1,
+            size: 1,
+            render: Render::Card,
+            directory: false,
+            revision: 0,
+        };
+        for ext in crate::library::IMAGES.split_ascii_whitespace() {
+            key.path = format!("sample.{}", ext.to_uppercase()).into();
+            assert_eq!(thumbnail_kind(&key), Some(Kind::Photo));
+        }
+        key.directory = true;
+        assert_eq!(thumbnail_kind(&key), None);
+        key.directory = false;
+        key.path = "sample.jp".into();
+        assert_eq!(thumbnail_kind(&key), None);
+    }
+
+    #[test]
+    fn csv_and_tsv_keep_multiline_fields_and_count_records() {
+        let text = "first,\"甲\r\n乙,\"\"quoted\"\"\n丙\",last\r\nnext,,end\r\nomit,3,4";
+        let rows = csv_rows(text, ',', 2, false);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], ["first", "甲\r\n乙,\"quoted\"\n丙", "last"]);
+        assert_eq!(rows[1], ["next", "", "end"]);
+        let rows = csv_rows("a\t\"b\nc\"\t\r\n", '\t', 6, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0], ["a", "b\nc", ""]);
+    }
+
+    #[test]
+    fn csv_limits_do_not_shift_omitted_fields_or_invent_partial_records() {
+        let text = format!(
+            "{}\"extra\nline\",over\nnext,end\n\"cut\n",
+            "x,".repeat(MAX_COLUMNS)
+        );
+        let rows = csv_rows(&text, ',', 6, true);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].len(), MAX_COLUMNS);
+        assert_eq!(rows[1], ["next", "end"]);
+        assert_eq!(rows[2], ["…"]);
+    }
+
+    #[test]
+    fn spreadsheet_skips_out_of_range_columns_without_shifting_them_left() {
+        let rows = xml_rows(
+            r#"<row><c r="A1"><v>a</v></c><c r="BM1"><v>hidden</v></c><c><v>later</v></c></row>
+            <row><c r="BL2"><v>last</v></c><c r="XFD2"><v>far</v></c></row>
+            <row><c/><c><v>second</v></c></row>"#,
+            &[],
+            false,
+            6,
+        );
+        assert_eq!(rows[0], ["a"]);
+        assert_eq!(rows[1].len(), MAX_COLUMNS);
+        assert_eq!(rows[1][63], "last");
+        assert_eq!(rows[2], ["", "second"]);
+    }
+
+    #[test]
+    fn spreadsheet_never_displays_unloaded_shared_string_ids_as_data() {
+        let table = xml_rows(
+            "<si/><si><t>loaded</t></si><si><t>omitted</t></si>",
+            &[],
+            true,
+            2,
+        )
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let rows = xml_rows(
+            r#"<row><c t="s"><v>1</v></c><c t="s"><v>2</v></c><c><v>2</v></c></row>"#,
+            &table,
+            false,
+            6,
+        );
+        assert_eq!(rows[0], ["loaded", "（文本不可用）", "2"]);
+    }
+
     #[test]
     fn spreadsheet_gaps() {
         let rows = xml_rows(

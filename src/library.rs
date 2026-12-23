@@ -29,11 +29,75 @@ const PRESETS: [(&str, u32, &str); 8] = [
     ("归档备份", 0xa855f7, ARCHIVES),
 ];
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagOrigin {
+    #[default]
+    Custom,
+    Builtin,
+    Pending,
+    Archive,
+}
+
+impl TagOrigin {
+    fn from_original_name(name: &str) -> Self {
+        match name {
+            "待处理" => Self::Pending,
+            "归档备份" => Self::Archive,
+            _ if PRESETS.iter().any(|p| p.0 == name) => Self::Builtin,
+            _ => Self::Custom,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(from = "StoredTag")]
 pub struct Tag {
     pub name: String,
     pub color: [u8; 3],
     pub extensions: Vec<String>,
+    pub origin: TagOrigin,
+}
+
+#[derive(Deserialize)]
+struct StoredTag {
+    name: String,
+    color: [u8; 3],
+    extensions: Vec<String>,
+    origin: Option<TagOrigin>,
+}
+
+impl From<StoredTag> for Tag {
+    fn from(tag: StoredTag) -> Self {
+        // Legacy indexes and exports only recorded the displayed name. Keep
+        // their previous priority rather than guessing from colors or order.
+        Self {
+            origin: tag
+                .origin
+                .unwrap_or_else(|| TagOrigin::from_original_name(&tag.name)),
+            name: tag.name,
+            color: tag.color,
+            extensions: tag.extensions,
+        }
+    }
+}
+
+impl Tag {
+    fn new_pending() -> Self {
+        Self {
+            name: "待处理".into(),
+            origin: TagOrigin::Pending,
+            color: [239, 68, 68],
+            extensions: vec![],
+        }
+    }
+
+    pub(crate) fn pending_name(tags: &[Self]) -> Option<&str> {
+        tags.iter()
+            .find(|t| t.origin == TagOrigin::Pending)
+            .or_else(|| tags.iter().find(|t| t.name == "待处理"))
+            .map(|t| t.name.as_str())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,12 +527,47 @@ fn same_or_child(path: &Path, parent: &Path) -> bool {
     }
 }
 
+pub(crate) fn validate_folder_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("请输入文件夹名称");
+    }
+    if name != name.trim() || name.ends_with('.') {
+        return Err("名称的首尾不能有空白，末尾不能有句点");
+    }
+    if name.chars().any(|c| {
+        c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) || !matches!(
+        Path::new(name).components().collect::<Vec<_>>().as_slice(),
+        [std::path::Component::Normal(_)]
+    ) {
+        return Err("请输入单个文件夹名称，不能包含路径或非法字符");
+    }
+    if name.encode_utf16().count() > 255 {
+        return Err("文件夹名称太长");
+    }
+    let head = name.split('.').next().unwrap_or(name).trim_end();
+    let device = head.to_ascii_uppercase();
+    if matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        device.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    }) {
+        return Err("此名称由 Windows 保留");
+    }
+    if ignored(&name.to_ascii_lowercase()) {
+        return Err("此名称由 Tuck In 保留");
+    }
+    Ok(())
+}
+
 pub(crate) fn valid_tag(name: &str) -> bool {
-    !name.is_empty()
-        && !name.ends_with('.')
-        && name == name.trim()
-        && !name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
-        && !name.chars().any(char::is_control)
+    validate_folder_name(name).is_ok()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -538,6 +637,7 @@ impl Library {
             tags: PRESETS
                 .into_iter()
                 .map(|(name, rgb, exts)| Tag {
+                    origin: TagOrigin::from_original_name(name),
                     name: name.to_owned(),
                     color: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
                     extensions: exts
@@ -613,13 +713,15 @@ impl Library {
         })
     }
 
-    fn extension_tag(&self, path: &Path) -> Option<&Tag> {
+    // Shared by the desktop preview, collection, and rescanning. The bool
+    // indicates that no extension matched, even when the fallback was renamed.
+    fn classification(&self, path: &Path, directory: bool) -> (&str, bool) {
         let ext = path
             .extension()
             .and_then(|x| x.to_str())
             .unwrap_or_default();
-        let preset = |t: &Tag| PRESETS.iter().any(|p| p.0 == t.name);
-        self.tags
+        let matched = self
+            .tags
             .iter()
             .filter(|t| {
                 !ext.is_empty()
@@ -629,7 +731,25 @@ impl Library {
                             .eq_ignore_ascii_case(ext)
                     })
             })
-            .min_by_key(|t| preset(t))
+            .min_by_key(|t| t.origin != TagOrigin::Custom);
+        if let Some(rule) = matched {
+            return (&rule.name, false);
+        }
+        if directory {
+            if let Some(archive) = self
+                .tags
+                .iter()
+                .find(|t| t.origin == TagOrigin::Archive)
+                .or_else(|| self.tags.iter().find(|t| t.name == "归档备份"))
+            {
+                return (&archive.name, true);
+            }
+        }
+        (Tag::pending_name(&self.tags).unwrap_or("待处理"), true)
+    }
+
+    pub(crate) fn classify(&self, path: &Path, directory: bool) -> String {
+        self.classification(path, directory).0.to_owned()
     }
 
     pub fn scan_tags(&self) -> TagScan {
@@ -640,15 +760,14 @@ impl Library {
         };
         for (index, item) in self.items.iter().enumerate().filter(|(_, i)| !i.is_dir) {
             scan.files += 1;
-            let rule = self.extension_tag(&item.path);
-            let to = rule.map_or("待处理", |t| t.name.as_str());
+            let (to, unmatched) = self.classification(&item.path, false);
             if item.tag != to {
                 scan.changes.push(TagChange {
                     index,
                     path: item.path.clone(),
                     from: item.tag.clone(),
                     to: to.to_owned(),
-                    unmatched: rule.is_none(),
+                    unmatched,
                     selected: true,
                 });
             }
@@ -671,32 +790,15 @@ impl Library {
         }
         self.edit(|lib| {
             if scan.changes.iter().any(|c| c.selected && c.unmatched)
-                && !lib.tags.iter().any(|t| t.name == "待处理")
+                && Tag::pending_name(&lib.tags).is_none()
             {
-                lib.tags.push(Tag {
-                    name: "待处理".into(),
-                    color: [239, 68, 68],
-                    extensions: vec![],
-                });
+                lib.tags.push(Tag::new_pending());
             }
             for row in scan.changes.iter().filter(|c| c.selected) {
                 row.to.clone_into(&mut lib.items[row.index].tag);
             }
         })?;
         Ok(count)
-    }
-
-    pub(crate) fn classify(&self, path: &Path, directory: bool) -> String {
-        let matched = self.extension_tag(path);
-        let fallback = if directory {
-            "归档备份"
-        } else {
-            "待处理"
-        };
-        matched
-            .or_else(|| self.tags.iter().find(|t| t.name == fallback))
-            .or_else(|| self.tags.first())
-            .map_or_else(String::new, |t| t.name.clone())
     }
 
     fn unique(&self, dir: &Path, source: &Path, directory: bool) -> io::Result<PathBuf> {
@@ -743,10 +845,11 @@ impl Library {
         }
         let src = std::path::absolute(src).map_err(|e| e.to_string())?;
         let meta = ordinary(&src).map_err(|e| e.to_string())?;
-        let tag = tag
-            .filter(|s| !s.is_empty())
-            .map_or_else(|| self.classify(&src, meta.is_dir()), str::to_owned);
-        if !tag.is_empty() && (!valid_tag(&tag) || !self.tags.iter().any(|t| t.name == tag)) {
+        let explicit = tag.filter(|s| !s.is_empty());
+        let tag = explicit.map_or_else(|| self.classify(&src, meta.is_dir()), str::to_owned);
+        let missing = !self.tags.iter().any(|t| t.name == tag);
+        let add_pending = missing && explicit.is_none() && tag == "待处理";
+        if missing && !add_pending {
             return Err("无效的标签".into());
         }
         if src.to_str().is_none() || src.file_name().is_none() || !self.root.is_absolute() {
@@ -776,14 +879,22 @@ impl Library {
         let existing = same_or_child(&source, &root);
         let prior = self.items.iter().position(|i| i.path == src);
         // Tagging an external file creates a reference, not a completed transfer.
-        if prior.is_some() && existing {
-            self.retag(&src, &tag)?;
+        if let Some(index) = prior.filter(|_| existing) {
+            self.edit(|lib| {
+                if add_pending {
+                    lib.tags.push(Tag::new_pending());
+                }
+                lib.items[index].tag = tag;
+            })?;
             return Ok(src);
         }
         let mut dest = src.clone();
         if !existing {
             let mut dir = self.root.clone();
             if subfolders && !tag.is_empty() {
+                // Existing libraries can contain labels from before validation
+                // was shared. Never use one as a folder unless it passes now.
+                validate_folder_name(&tag).map_err(|e| format!("请先重命名标签「{tag}」。{e}"))?;
                 dir.push(&tag);
                 fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 ordinary(&dir).map_err(|e| e.to_string())?;
@@ -812,12 +923,18 @@ impl Library {
         if moving && meta.is_dir() {
             self.relocate(&src, Some(&dest));
         }
+        if add_pending {
+            self.tags.push(Tag::new_pending());
+        }
         self.items.insert(0, item);
         if moving {
             self.origins.insert(dest.clone(), src.clone());
         }
         // A failed transfer must put back any pre-existing tag and all child paths.
         let rollback = |lib: &mut Self| {
+            if add_pending {
+                lib.tags.pop();
+            }
             lib.items.remove(0);
             lib.origins.remove(&dest);
             if moving && meta.is_dir() {
@@ -1101,6 +1218,7 @@ impl Library {
         })
     }
 
+    #[cfg(test)]
     pub fn retag(&mut self, path: &Path, tag: &str) -> Result<(), String> {
         if !tag.is_empty() && !self.tags.iter().any(|t| t.name == tag) {
             return Err("找不到标签".into());
@@ -1154,18 +1272,19 @@ impl Library {
     pub fn set_tag(
         &mut self,
         index: Option<usize>,
-        replacement: Option<Tag>,
+        mut replacement: Option<Tag>,
     ) -> Result<(), String> {
         if index.is_some_and(|i| i >= self.tags.len()) {
             return Err("找不到标签".into());
         }
-        if let Some(tag) = &replacement {
-            if !valid_tag(&tag.name)
-                || self
-                    .tags
-                    .iter()
-                    .enumerate()
-                    .any(|(i, t)| Some(i) != index && t.name.eq_ignore_ascii_case(&tag.name))
+        if let Some(tag) = &mut replacement {
+            tag.origin = index.map_or(TagOrigin::Custom, |i| self.tags[i].origin);
+            validate_folder_name(&tag.name).map_err(|e| format!("标签名无效。{e}"))?;
+            if self
+                .tags
+                .iter()
+                .enumerate()
+                .any(|(i, t)| Some(i) != index && t.name.eq_ignore_ascii_case(&tag.name))
             {
                 return Err("请使用合法且不重复的标签名".into());
             }
@@ -1294,6 +1413,150 @@ pub(crate) mod tests {
             assert_eq!(lib.file_colors()[&child], FileColor::Blue);
             assert_eq!(lib.file_colors().len(), 2);
             assert_eq!(fs::read(&child).unwrap(), b"content");
+        });
+    }
+
+    #[test]
+    fn renamed_presets_keep_priority_across_upgrade_and_import() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let lib = Library::load(&cfg, &vault);
+            lib.save().unwrap();
+            // Old local indexes and portable exports had no origin marker.
+            let mut legacy = serde_json::to_value(&lib).unwrap();
+            for tag in legacy["tags"].as_array_mut().unwrap() {
+                tag.as_object_mut().unwrap().remove("origin");
+            }
+            fs::write(&lib.config, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let mut lib = Library::load(&cfg, &vault);
+            let pdf = Path::new("report.PDF");
+            let rule = |name: &str| Tag {
+                name: name.into(),
+                extensions: vec![".pdf".into()],
+                ..Tag::default()
+            };
+            lib.set_tag(None, Some(rule("发票"))).unwrap();
+            lib.set_tag(Some(1), Some(rule("办公资料"))).unwrap();
+            assert_eq!(lib.classify(pdf, false), "发票");
+            let mut saved = Library::load(&cfg, &vault);
+            assert_eq!(saved.classify(pdf, false), "发票");
+            let exported = serde_json::to_vec(&saved.tags).unwrap();
+            saved.merge_import_tags(serde_json::from_slice(&exported).unwrap());
+            assert_eq!(saved.classify(pdf, false), "发票");
+            // Reusing a freed preset name must not turn a new rule into a preset.
+            saved.set_tag(None, Some(rule("文档资料"))).unwrap();
+            saved.tags.swap(8, 9);
+            saved.save().unwrap();
+            assert_eq!(Library::load(&cfg, &vault).classify(pdf, false), "文档资料");
+        });
+    }
+
+    #[test]
+    fn renamed_fallback_agrees_in_preview_collection_and_rescan() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let mut lib = Library::load(&cfg, &vault);
+            let idx = lib.tags.iter().position(|t| t.name == "待处理").unwrap();
+            lib.set_tag(
+                Some(idx),
+                Some(Tag {
+                    name: "收件箱".into(),
+                    ..Tag::default()
+                }),
+            )
+            .unwrap();
+            let mut lib = Library::load(&cfg, &vault);
+            let src = base.join("unknown.xxx");
+            fs::write(&src, b"keep").unwrap();
+            assert_eq!(lib.classify(&src, false), "收件箱");
+            let dest = lib.collect(&src, None, true, true).unwrap();
+            assert_eq!(dest, vault.join("收件箱").join("unknown.xxx"));
+            assert!(lib.scan_tags().changes.is_empty());
+            lib.retag(&dest, "应用").unwrap();
+            let scan = lib.scan_tags();
+            assert!(scan.changes[0].unmatched);
+            assert_eq!(scan.changes[0].to, "收件箱");
+            lib.apply_scan(&scan).unwrap();
+            assert!(!lib.tags.iter().any(|t| t.name == "待处理"));
+            assert_eq!(lib.items[0].tag, "收件箱");
+            assert_eq!(fs::read(src).unwrap(), b"keep");
+        });
+    }
+
+    #[test]
+    fn missing_pending_is_recreated_only_on_successful_collection() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let mut lib = Library::load(&cfg, &vault);
+            let idx = lib.tags.iter().position(|t| t.name == "待处理").unwrap();
+            lib.set_tag(Some(idx), None).unwrap();
+            let src = base.join("README");
+            fs::write(&src, b"keep").unwrap();
+            assert_eq!(lib.classify(&src, false), "待处理");
+            assert!(!lib.tags.iter().any(|t| t.name == "待处理"));
+            assert!(lib.collect(&src, Some("待处理"), false, true).is_err());
+            let blocked = base.join("blocked");
+            fs::write(&blocked, b"read-only parent").unwrap();
+            let config = std::mem::replace(&mut lib.config, blocked.join("library.json"));
+            assert!(lib.collect(&src, None, false, false).is_err());
+            lib.config = config;
+            assert!(lib.items.is_empty() && src.exists());
+            assert!(!lib.tags.iter().any(|t| t.name == "待处理"));
+            let dest = lib.collect(&src, None, true, true).unwrap();
+            assert_eq!(dest, vault.join("待处理").join("README"));
+            let lib = Library::load(&cfg, &vault);
+            assert_eq!(lib.tags.iter().filter(|t| t.name == "待处理").count(), 1);
+            assert_eq!(lib.items[0].tag, "待处理");
+            assert!(lib.scan_tags().changes.is_empty());
+        });
+    }
+
+    #[test]
+    fn legacy_hidden_tag_never_creates_a_hidden_folder() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let mut lib = Library::load(&cfg, &vault);
+            for name in ["~$Draft", "Thumbs.DB", "COM1.txt", "NUL", &"x".repeat(256)] {
+                assert!(
+                    lib.set_tag(
+                        None,
+                        Some(Tag {
+                            name: name.into(),
+                            ..Tag::default()
+                        })
+                    )
+                    .is_err(),
+                    "{name}"
+                );
+            }
+            lib.tags.push(Tag {
+                name: "~$Draft".into(),
+                extensions: vec![".legacy".into()],
+                ..Tag::default()
+            });
+            lib.save().unwrap();
+            let mut lib = Library::load(&cfg, &vault);
+            let src = base.join("private.legacy");
+            fs::write(&src, b"keep").unwrap();
+            assert!(lib.collect(&src, None, false, true).is_err());
+            assert!(!vault.join("~$Draft").exists());
+            assert_eq!(fs::read(&src).unwrap(), b"keep");
+            assert!(lib.items.is_empty());
+            lib.tag_reference(&src, "~$Draft").unwrap();
+            let index = lib.tags.len() - 1;
+            lib.set_tag(
+                Some(index),
+                Some(Tag {
+                    name: "Draft".into(),
+                    ..lib.tags[index].clone()
+                }),
+            )
+            .unwrap();
+            assert_eq!(lib.items[0].tag, "Draft");
         });
     }
 
@@ -1507,6 +1770,7 @@ pub(crate) mod tests {
                 name: "自定义".into(),
                 extensions: vec!["*.JPG".into()],
                 color: [1, 2, 3],
+                ..Tag::default()
             });
             lib.mappings.push(src.clone());
             let copied = lib.collect(&child, None, true, true).unwrap();
@@ -1816,6 +2080,7 @@ pub(crate) mod tests {
                 name: name.into(),
                 color: [20, 50, 70],
                 extensions: vec![".pdf".into()],
+                ..Tag::default()
             };
             for name in ["Work", "旧资料", "unused", "新资料"] {
                 lib.set_tag(None, Some(tag(name))).unwrap();

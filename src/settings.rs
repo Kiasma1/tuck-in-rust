@@ -283,6 +283,7 @@ fn rules(ui: &mut Ui, tags: &[Tag], out: &mut Option<Action>) {
     };
     let start = if stacked { 12. } else { label_width };
     let span = (width - start - if stacked { 12. } else { 87. }).max(32.);
+    let pending = Tag::pending_name(tags);
     for (index, tag) in tags.iter().enumerate() {
         let mut chips = Vec::with_capacity(tag.extensions.len());
         let (mut x, mut y, mut row_h) = (0., 0., 21_f32);
@@ -346,7 +347,7 @@ fn rules(ui: &mut Ui, tags: &[Tag], out: &mut Option<Action>) {
             left_text(
                 p,
                 pos2(origin.x, origin.y + height * 0.5),
-                if tag.name == "待处理" {
+                if pending == Some(tag.name.as_str()) {
                     "接收未匹配的文件"
                 } else {
                     "未设后缀"

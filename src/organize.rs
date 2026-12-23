@@ -1,4 +1,4 @@
-//! Manual desktop collection. The watcher never receives the shared desktop.
+//! Desktop and direct file transfers. The watcher never receives the shared desktop.
 //! A batch has exclusive access to the library until its last event is consumed.
 use super::*;
 use library::DesktopEntry;
@@ -261,6 +261,47 @@ struct Worker {
     done: usize,
     total: usize,
 }
+impl Worker {
+    fn spawn(
+        task: Task,
+        lib: &Library,
+        total: usize,
+        run: impl FnOnce(&mut Library, &AtomicBool, &mpsc::Sender<Update>) + Send + 'static,
+    ) -> Self {
+        let mut library = lib.clone();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        std::thread::spawn(move || {
+            run(&mut library, &stop, &tx);
+            if task != Task::Scan {
+                let _ = tx.send(Update::Finished(Box::new(library)));
+            }
+        });
+        Self {
+            task,
+            rx,
+            cancel,
+            done: 0,
+            total,
+        }
+    }
+
+    fn stop(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[path = "file_transfer.rs"]
+mod file_transfer;
+pub(crate) use file_transfer::{Operation, Transfer};
+
 #[derive(Default)]
 struct Stats {
     selected: usize,
@@ -320,7 +361,7 @@ impl Sheet {
             return false;
         }
         if let Some(w) = &self.worker {
-            w.cancel.store(true, Ordering::Release);
+            w.stop();
             return false;
         }
         true
@@ -399,28 +440,22 @@ impl Sheet {
                 .and_then(|i| lib.tags.get(i))
                 .map(|t| t.name.clone()),
         };
-        let mut library = lib.clone();
-        let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.worker = Some(Worker {
+        self.worker = Some(Worker::spawn(
             task,
-            rx,
-            cancel: cancel.clone(),
-            done: 0,
-            total: jobs.len(),
-        });
-        std::thread::spawn(move || {
-            if task == Task::Scan {
-                let _ = tx.send(Update::Scanned(batch.sources.scan(&library)));
-            } else {
-                batch.run(&mut library, &jobs, &cancel, |i, result, signature| {
-                    if tx.send(Update::Item(i, result, signature)).is_err() {
-                        cancel.store(true, Ordering::Release);
-                    }
-                });
-                let _ = tx.send(Update::Finished(Box::new(library)));
-            }
-        });
+            lib,
+            jobs.len(),
+            move |library, cancel, tx| {
+                if task == Task::Scan {
+                    let _ = tx.send(Update::Scanned(batch.sources.scan(library)));
+                } else {
+                    batch.run(library, &jobs, cancel, |i, result, signature| {
+                        if tx.send(Update::Item(i, result, signature)).is_err() {
+                            cancel.store(true, Ordering::Release);
+                        }
+                    });
+                }
+            },
+        ));
     }
     fn poll(&mut self, app: &mut App) {
         let Some(w) = self.worker.as_mut() else {
@@ -453,14 +488,14 @@ impl Sheet {
                     self.report = true;
                     self.worker = None;
                     app.library = *lib;
-                    app.refresh();
+                    app.reload_files();
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.worker = None;
                     app.library = Library::load(&app.dir, &app.library.root);
-                    app.refresh();
+                    app.reload_files();
                     self.fatal = Some("任务中断，请检查桌面和收纳目录，再重新扫描".to_string());
                     break;
                 }

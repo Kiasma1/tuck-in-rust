@@ -134,6 +134,7 @@ struct Header<'a> {
 struct Usage {
     entries: HashMap<PathBuf, (u64, SystemTime)>,
     bytes: u64,
+    scanned: bool,
 }
 
 impl Usage {
@@ -153,7 +154,7 @@ impl Usage {
 pub(super) struct DiskCache {
     root: PathBuf,
     limit: u64,
-    usage: Mutex<Option<Usage>>,
+    usage: Mutex<Usage>,
 }
 
 impl DiskCache {
@@ -245,8 +246,11 @@ impl DiskCache {
             // Our payload stores ColorImage's premultiplied bytes exactly.
             Decoded::Pixels(ColorImage::from_rgba_premultiplied(size, image.as_raw()), 1)
         };
-        if let Ok(mut index) = self.usage.lock() {
-            if let Some((_, accessed)) = index.as_mut().and_then(|i| i.entries.get_mut(&slot)) {
+        if let Ok(mut usage) = self.usage.lock() {
+            if !usage.scanned {
+                // Keep early hits without scanning the cache on the first read.
+                usage.record(slot, file_len, SystemTime::now());
+            } else if let Some((_, accessed)) = usage.entries.get_mut(&slot) {
                 *accessed = SystemTime::now();
             }
         }
@@ -305,12 +309,11 @@ impl DiskCache {
             return Ok(());
         }
 
-        let mut slot_index = self.usage.lock().map_err(|_| io::ErrorKind::Other)?;
+        let mut usage = self.usage.lock().map_err(|_| io::ErrorKind::Other)?;
         self.checked_root(true)?;
-        if slot_index.is_none() {
-            *slot_index = Some(scan_usage(&self.root)?);
+        if !usage.scanned {
+            *usage = scan_usage(&self.root, &usage)?;
         }
-        let usage = slot_index.as_mut().expect("index initialized");
         let slot = self.slot(path, kind);
 
         // Refuse existing non-owned paths. This matters when the application
@@ -449,7 +452,7 @@ fn managed_name(path: &Path) -> bool {
         .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
-fn scan_usage(dir: &Path) -> io::Result<Usage> {
+fn scan_usage(dir: &Path, early: &Usage) -> io::Result<Usage> {
     let mut usage = Usage::default();
     for item in fs::read_dir(dir)? {
         let item = item?;
@@ -459,13 +462,14 @@ fn scan_usage(dir: &Path) -> io::Result<Usage> {
         }
         let meta = fs::symlink_metadata(&path)?;
         if plain_file(&meta) {
-            usage.record(
-                path,
-                meta.len(),
-                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            let accessed = early.entries.get(&path).map_or_else(
+                || meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                |(_, used)| *used,
             );
+            usage.record(path, meta.len(), accessed);
         }
     }
+    usage.scanned = true;
     Ok(usage)
 }
 
@@ -584,6 +588,46 @@ mod tests {
             assert!(cache.load(&a, Kind::Web, stamp).is_none());
             cache.store(&a, Kind::Web, stamp, &Decoded::Ready(Content::BlankWeb));
             assert!(cache.load(&a, Kind::Web, stamp).is_some());
+        });
+    }
+
+    #[test]
+    fn first_hit_after_restart_survives_the_first_eviction() {
+        crate::library::tests::fixture(|dir| {
+            let root = dir.join("cache");
+            let cache = DiskCache::new(root.clone());
+            let paths = ["a.png", "b.png", "c.png"].map(|p| dir.join(p));
+            let stamps = paths.each_ref().map(|p| {
+                fs::write(p, b"source").unwrap();
+                Stamp::read(p).unwrap()
+            });
+            let picture = Decoded::Pixels(ColorImage::new([80, 60], Color32::WHITE), 1);
+            let mut total = 0;
+            for i in 0..2 {
+                cache.store(&paths[i], Kind::Photo, stamps[i], &picture);
+                let file = File::options()
+                    .write(true)
+                    .open(cache.slot(&paths[i], Kind::Photo))
+                    .unwrap();
+                file.set_modified(
+                    SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100 + i as u64),
+                )
+                .unwrap();
+                total += file.metadata().unwrap().len();
+            }
+            drop(cache);
+            let mut restarted = DiskCache::new(root);
+            restarted.limit = total + 64;
+            assert!(restarted.load(&paths[0], Kind::Photo, stamps[0]).is_some());
+            assert!(!restarted.usage.lock().unwrap().scanned);
+            restarted.store(&paths[2], Kind::Photo, stamps[2], &picture);
+            for i in 0..3 {
+                assert_eq!(
+                    restarted.load(&paths[i], Kind::Photo, stamps[i]).is_some(),
+                    i != 1
+                );
+            }
+            assert!(restarted.usage.lock().unwrap().bytes <= restarted.limit);
         });
     }
 

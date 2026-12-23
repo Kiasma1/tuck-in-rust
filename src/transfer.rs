@@ -174,7 +174,15 @@ impl App {
     }
 
     pub(super) fn watch_tick(&mut self) {
-        if self.organize.is_some() {
+        if self.organize.is_some()
+            || self.transfer.is_some()
+            || self.new_folder.is_some()
+            || self.recycling.is_some()
+            || self.editor.is_some()
+            || self.tag_scan.is_some()
+            || self.settings
+            || self.files.active()
+        {
             return;
         }
         if !self.prefs.watch || self.shot.is_some() || self.library.load_error().is_some() {
@@ -256,6 +264,7 @@ impl App {
         });
         match result {
             Ok(backup) => {
+                self.search.invalidate();
                 self.watch = Watch::default();
                 self.close_panel();
                 set_lang(self.prefs.lang);

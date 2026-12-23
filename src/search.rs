@@ -362,19 +362,35 @@ fn search_update(dirs: Vec<Arc<Directory>>, truncated: bool, done: bool) -> Upda
     Update::Snapshot(dirs, index, truncated, done)
 }
 
-fn scan(path: PathBuf, mut roots: Vec<PathBuf>, tx: Sender<Update>, cancel: Arc<AtomicBool>) {
+fn scan(
+    path: PathBuf,
+    mut roots: Vec<PathBuf>,
+    mapped: Vec<PathBuf>,
+    read_cache: bool,
+    tx: Sender<Update>,
+    cancel: Arc<AtomicBool>,
+) {
     if roots.is_empty() {
         roots = fixed_roots();
+        // Prioritize mapped folders already inside our local search scope.
+        // Never add a network drive just because it was mapped in the drawer.
+        let mut priority: Vec<_> = mapped
+            .into_iter()
+            .filter(|dir| roots.iter().any(|r| dir.starts_with(r)))
+            .collect();
+        priority.append(&mut roots);
+        roots = priority;
     }
     let cancelled = || cancel.load(Ordering::Relaxed);
-    let cached = Cache::load(&path, &roots).is_some_and(|cache| {
-        tx.send(search_update(
-            cache.dirs.into_iter().map(Arc::new).collect(),
-            cache.truncated,
-            false,
-        ))
-        .is_ok()
-    });
+    let cached = read_cache
+        && Cache::load(&path, &roots).is_some_and(|cache| {
+            tx.send(search_update(
+                cache.dirs.into_iter().map(Arc::new).collect(),
+                cache.truncated,
+                false,
+            ))
+            .is_ok()
+        });
     let mut queue: VecDeque<_> = roots.iter().cloned().map(|r| (r, 0u8)).collect();
     let mut seen = HashSet::new();
     let mut dirs = Vec::new();
@@ -489,7 +505,15 @@ struct LastQuery {
     items: Vec<Item>,
 }
 
+#[derive(PartialEq)]
+enum ScanState {
+    New,
+    Current,
+    Dirty,
+}
+
 pub struct Search {
+    state: ScanState,
     cache: PathBuf,
     rx: Option<Receiver<Update>>,
     cancel: Arc<AtomicBool>,
@@ -503,6 +527,7 @@ pub struct Search {
 impl Search {
     pub fn new(dir: &Path) -> Self {
         Self {
+            state: ScanState::New,
             cache: dir.join("search-v1.json"),
             rx: None,
             cancel: Arc::default(),
@@ -514,7 +539,16 @@ impl Search {
         }
     }
 
-    pub fn start(&mut self, roots: Vec<PathBuf>) {
+    pub fn ensure_current(&mut self, sandbox: Option<&Path>, mappings: &[PathBuf]) {
+        if self.state != ScanState::Current {
+            let roots = sandbox.map(|dir| vec![dir.to_owned()]).unwrap_or_default();
+            self.start(roots, mappings.to_vec());
+        }
+    }
+
+    fn start(&mut self, roots: Vec<PathBuf>, mapped: Vec<PathBuf>) {
+        let read_cache = self.state == ScanState::New;
+        self.state = ScanState::Current;
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::default();
         let cancel = self.cancel.clone();
@@ -526,7 +560,7 @@ impl Search {
         self.dirs.clear();
         self.index = Postings::default();
         self.previous.take();
-        thread::spawn(move || scan(path, roots, tx, cancel));
+        thread::spawn(move || scan(path, roots, mapped, read_cache, tx, cancel));
     }
 
     pub fn poll(&mut self) -> bool {
@@ -564,7 +598,12 @@ impl Search {
         self.count
     }
 
+    // Discard the receiver too: a snapshot from before the file operation
+    // must never become the final answer after a move or mkdir.
     pub fn invalidate(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.rx = None;
+        self.state = ScanState::Dirty;
         self.previous.take();
     }
     pub fn query(&self, q: &str, filter: &str) -> Vec<Item> {
@@ -796,6 +835,57 @@ mod tests {
     }
 
     #[test]
+    fn identical_query_finds_new_folder_and_follows_a_moved_file() {
+        crate::library::tests::fixture(|base| {
+            let root = base.join("mapped");
+            fs::create_dir(&root).unwrap();
+            let mut s = Search::new(base);
+            s.ensure_current(Some(&root), &[]);
+            finish(&mut s);
+            assert!(s.query("项目资料", "全部").is_empty());
+
+            let folder = root.join("项目资料");
+            fs::create_dir(&folder).unwrap();
+            let paper = root.join("paper.pdf");
+            fs::write(&paper, "abc").unwrap();
+            s.invalidate();
+            s.ensure_current(Some(&root), &[]);
+            finish(&mut s);
+            assert_eq!(s.query("项目资料", "全部")[0].path, folder);
+            assert_eq!(s.query("paper", "全部")[0].path, paper);
+
+            let moved = folder.join("paper.pdf");
+            fs::rename(&paper, &moved).unwrap();
+            s.invalidate();
+            s.ensure_current(Some(&root), &[]);
+            finish(&mut s);
+            let hits = s.query("paper", "全部");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].path, moved);
+            s.ensure_current(Some(&root), &[]);
+            assert!(!s.busy(), "ordinary keystrokes must not restart the scan");
+        });
+    }
+
+    #[test]
+    fn invalidation_drops_an_in_flight_scan_and_coalesces_changes() {
+        crate::library::tests::fixture(|base| {
+            let mut s = Search::new(base);
+            s.ensure_current(Some(base), &[]);
+            let old = s.cancel.clone();
+            s.invalidate();
+            assert!(old.load(Ordering::Relaxed));
+            assert!(!s.poll());
+            fs::write(base.join("late.txt"), "new").unwrap();
+            s.invalidate();
+            assert!(!s.busy());
+            s.ensure_current(Some(base), &[]);
+            finish(&mut s);
+            assert_eq!(s.query("late", "全部").len(), 1);
+        });
+    }
+
+    #[test]
     fn isolated_cache_scan_refresh_and_scope() {
         crate::library::tests::fixture(|base| {
             let dir = base.join("扫描");
@@ -811,7 +901,7 @@ mod tests {
             assert!(!search.busy());
             assert_eq!(search.len(), 0);
             let roots = vec![dir.clone(), sub.clone()];
-            search.start(roots.clone());
+            search.start(roots.clone(), vec![]);
             finish(&mut search);
             assert_eq!(search.len(), 3);
             assert_eq!(search.query("deck", "全部")[0].path, sub.join("Deck.PNG"));
@@ -821,10 +911,10 @@ mod tests {
             assert!(Cache::load(&search.cache, &roots).is_some());
             assert!(Cache::load(&search.cache, std::slice::from_ref(&other)).is_none());
             fs::write(sub.join("deck3.jpg"), b"new").unwrap();
-            search.start(roots);
+            search.start(roots, vec![]);
             finish(&mut search);
             assert_eq!(search.query("deck", "图片").len(), 2);
-            search.start(vec![other]);
+            search.start(vec![other], vec![]);
             finish(&mut search);
             assert_eq!(search.len(), 1);
             assert!(search.query("deck", "全部").is_empty());
