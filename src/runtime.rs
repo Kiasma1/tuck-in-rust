@@ -34,45 +34,11 @@ fn preview_due(left: &mut Option<Instant>, now: Instant, keep: bool, delay: Dura
     }
     now.saturating_duration_since(*left.get_or_insert(now)) >= delay
 }
-const CASES: [&str; 37] = [
-    "drawer",
-    "files",
-    "calendar",
-    "settings",
-    "right",
-    "top",
-    "collapsed",
-    "todos",
-    "search",
-    "tags",
-    "organize",
-    "shared",
-    "report",
-    "restored",
-    "hover",
-    "gap",
-    "panel",
-    "blank",
-    "web",
-    "context",
-    "recycle",
-    "retag",
-    "mapped",
-    "folder",
-    "rule-edit",
-    "rule-scan",
-    "rule-applied",
-    "settings-rules",
-    "web-blank",
-    "quick-web-blank",
-    "drag-mapped-preview",
-    "drag-mapped-drop",
-    "external-mapped-preview",
-    "external-mapped-drop",
-    "mapped-new-folder",
-    "nested-new-folder",
-    "mapped-file-colors",
-];
+
+#[path = "visual_cases.rs"]
+mod visual_cases;
+use visual_cases::CASES;
+
 impl App {
     fn capture(&mut self, ctx: &Context) {
         let Some(shot) = &mut self.shot else { return };
@@ -475,9 +441,9 @@ impl App {
         }
         ctx.request_repaint();
     }
-    fn apply_prefs(&mut self, prev: &Prefs) {
+    fn apply_prefs(&mut self, prev: Prefs, ctx: &Context) {
         self.prefs.validate();
-        if self.shot.is_some() || self.prefs == *prev {
+        if self.shot.is_some() || (self.prefs == prev && self.prefs_save != PrefsSave::Resizing) {
             return;
         }
         if prev.watch != self.prefs.watch || prev.skip != self.prefs.skip {
@@ -501,7 +467,12 @@ impl App {
         if (!self.prefs.calendar && self.view == View::Calendar) || prev.edge != self.prefs.edge {
             self.close_panel();
         }
-        self.save();
+        // A release frame can have no delta, or the handle may no longer
+        // be drawn. Use the global button state rather than the hover area.
+        let down = ctx.input(|i| i.pointer.primary_down());
+        if let Err(e) = self.prefs_save.update(prev, &self.prefs, down, &self.dir) {
+            self.notify(e)
+        }
     }
     fn escape(&mut self, ctx: &Context) {
         if let Some(job) = &self.transfer {
@@ -1162,6 +1133,13 @@ impl eframe::App for App {
             raw.events.push(Event::Text("指南".to_owned()));
         }
     }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if self.shot.is_none() {
+            if let Err(e) = self.prefs_save.flush(&self.prefs, &self.dir) {
+                eprintln!("保存设置失败：{e}");
+            }
+        }
+    }
     fn clear_color(&self, _: &Visuals) -> [f32; 4] {
         [0.; 4]
     }
@@ -1194,7 +1172,7 @@ impl eframe::App for App {
             self.paint(ctx, ui, s, mouse);
         });
         self.files.finish_previews(ctx);
-        self.apply_prefs(&prev);
+        self.apply_prefs(prev, ctx);
         if self.sandbox && self.tray.is_some() {
             platform::mark_open(self.hwnd, self.show && self.amount > 0.92);
         }

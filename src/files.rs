@@ -1,15 +1,12 @@
 //! The file browser, including list, grid, global results and Quick Look.
 use crate::skin::{font, gray};
 use crate::{
-    library::{FileColor, Item, Tag},
+    library::{FileColor, Item, Library, Tag},
     preview::{app, ext, Cache, Content, Priority},
     tr,
 };
 use egui::*;
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-};
+use std::{collections::HashSet, path::PathBuf};
 #[path = "groups.rs"]
 mod groups;
 
@@ -1476,13 +1473,13 @@ impl Files {
         r: Rect,
         title: &str,
         items: &[Item],
-        tags: &[Tag],
+        library: &Library,
         search: bool,
         can_back: bool,
-        file_colors: &HashMap<PathBuf, FileColor>,
     ) -> Option<Action> {
         self.inline_visible = false;
         let pending = self.action.take();
+        let tags = &library.tags;
         if !self
             .tags
             .iter()
@@ -1824,7 +1821,7 @@ impl Files {
                                 apps,
                                 search,
                                 over,
-                                file_colors.get(&item.path).copied(),
+                                library.file_colors().get(&item.path).copied(),
                             );
                         }
                         if !enabled {
@@ -2153,7 +2150,7 @@ impl Files {
             }
         }
         if ui.is_enabled() {
-            self.popup(ui, r, &sorted, search, &tiles, file_colors);
+            self.popup(ui, r, &sorted, search, &tiles, library);
             self.expanded_group(ui, r, &tiles);
         }
         let action = pending.or_else(|| self.action.take());
@@ -2174,7 +2171,7 @@ impl Files {
         sorted: &[&Item],
         search: bool,
         tiles: &groups::Tiles<'_>,
-        file_colors: &HashMap<PathBuf, FileColor>,
+        library: &Library,
     ) {
         let Some(mut menu) = self.menu.take() else {
             return;
@@ -2183,7 +2180,20 @@ impl Files {
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             return;
         }
-        let owned = !self.linked && !search;
+        let can_tag = !self.linked && !search;
+        let batch = self.selected.len() > 1
+            && menu
+                .file
+                .as_ref()
+                .is_some_and(|f| self.selected.contains(&f.path));
+        // Restore and Forget target one exact record, never a parent directory
+        // or the first member of a batch. Legacy records can lack a restore ID.
+        let record = menu
+            .file
+            .as_ref()
+            .filter(|_| !batch && matches!(menu.page, MenuPage::Actions))
+            .filter(|file| library.has_record(&file.path));
+        let can_restore = record.is_some_and(|item| library.has_origin(&item.path));
         let html = menu
             .file
             .as_ref()
@@ -2195,7 +2205,9 @@ impl Files {
                 MenuPage::Tags => (self.tags.len() + 1) as f32 * 28. + 18.,
                 MenuPage::FileColors => (FILE_COLORS.len() + 1) as f32 * 27. + 18.,
                 MenuPage::Actions => {
-                    (if owned { 276. } else { 189. }) + if html { 27. } else { 0. }
+                    let extra = [html, can_tag, can_restore, record.is_some()];
+                    189. + 27. * extra.into_iter().filter(|show| *show).count() as f32
+                        + if can_tag || record.is_some() { 6. } else { 0. }
                 }
             }
         };
@@ -2251,7 +2263,7 @@ impl Files {
                             return;
                         };
                         let marked_batch = || {
-                            if self.selected.len() > 1 && self.selected.contains(&path) {
+                            if batch {
                                 groups::expand(&self.selected, tiles)
                             } else {
                                 vec![path.clone()]
@@ -2321,21 +2333,26 @@ impl Files {
                             if row(
                                 ui,
                                 &tr("颜色标记…"),
-                                file_colors.get(&path).copied().map(file_color_swatch),
+                                library
+                                    .file_colors()
+                                    .get(&path)
+                                    .copied()
+                                    .map(file_color_swatch),
                                 false,
                             ) {
                                 menu.page = MenuPage::FileColors;
                             }
-                            if owned {
+                            if can_tag || record.is_some() {
                                 ui.separator();
-                                if row(ui, &tr("移至标签 ▾"), None, false) {
+                                if can_tag && row(ui, &tr("移至标签 ▾"), None, false) {
                                     menu.page = MenuPage::Tags;
                                 }
-                                if row(ui, &tr("还原到原位置"), None, false) {
+                                if can_restore && row(ui, &tr("还原到原位置"), None, false) {
                                     self.action = Some(Action::Restore(path.clone()));
                                     close = true;
                                 }
-                                if row(ui, &tr("仅从收纳箱移除"), None, false) {
+                                if record.is_some() && row(ui, &tr("仅从收纳箱移除"), None, false)
+                                {
                                     self.action = Some(Action::Forget(path.clone()));
                                     close = true;
                                 }
@@ -2764,16 +2781,7 @@ mod tests {
                 if !enabled {
                     ui.disable();
                 }
-                action = files.ui(
-                    ui,
-                    bounds,
-                    "test",
-                    items,
-                    &[],
-                    search,
-                    back,
-                    &HashMap::new(),
-                );
+                action = files.ui(ui, bounds, "test", items, &Library::default(), search, back);
             });
         });
         action
@@ -2822,10 +2830,9 @@ mod tests {
                         bounds,
                         "offline",
                         &[],
-                        &[],
+                        &Library::default(),
                         false,
                         false,
-                        &HashMap::new(),
                     );
                 });
             });
@@ -2978,12 +2985,13 @@ mod tests {
             assert_eq!(files.recycle_count(&tiles, Some(d)), Some(1));
             let click_delete = |files: &mut Files| {
                 click_menu(
-                    &Context::default(),
+                    &Library::default(),
+                    false,
                     files,
                     &items[2],
                     MenuPage::Actions,
                     &tiles,
-                    249.,
+                    195.,
                 )
             };
             assert!(click_delete(&mut files).is_none());
@@ -3077,13 +3085,15 @@ mod tests {
     }
 
     fn click_menu(
-        ctx: &Context,
+        library: &Library,
+        search: bool,
         files: &mut Files,
         entry: &Item,
         page: MenuPage,
         tiles: &groups::Tiles<'_>,
         y: f32,
     ) -> Option<Action> {
+        let ctx = Context::default();
         let origin = pos2(100., 100.);
         let bounds = rect(0., 0., 780., 600.);
         files.menu = Some(Menu {
@@ -3101,7 +3111,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        files.popup(ui, bounds, &[], false, tiles, &HashMap::new());
+                        files.popup(ui, bounds, &[], search, tiles, library);
                     });
                 },
             );
@@ -3120,20 +3130,117 @@ mod tests {
     }
 
     #[test]
+    fn menu_actions_follow_exact_collection_records_across_views() {
+        crate::library::tests::fixture(|dir| {
+            let mut lib = Library::load(&dir.join("cfg"), &dir.join("vault"));
+            let folder = dir.join("folder");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("child.txt"), b"child").unwrap();
+            let moved = lib.collect(&folder, None, false, false).unwrap();
+            let source = dir.join("source.txt");
+            std::fs::write(&source, b"keep").unwrap();
+            let copied = lib.collect(&source, None, true, false).unwrap();
+            lib.tag_reference(&source, "重要工作").unwrap();
+            let child = moved.join("child.txt");
+            let click = |lib: &Library, path: &PathBuf, linked, search, y| {
+                let mut files = Files {
+                    linked,
+                    ..Default::default()
+                };
+                click_menu(
+                    lib,
+                    search,
+                    &mut files,
+                    &Item::from_path(path),
+                    MenuPage::Actions,
+                    &groups::Tiles::new(),
+                    y,
+                )
+            };
+            // Click the actual rows. An unavailable operation must disappear,
+            // moving the next valid action up in its place.
+            assert!(
+                matches!(click(&lib, &moved, false, false, 188.), Some(Action::Restore(p)) if p == moved)
+            );
+            assert!(
+                matches!(click(&lib, &moved, false, false, 215.), Some(Action::Forget(p)) if p == moved)
+            );
+            for path in [&source, &copied] {
+                assert!(
+                    matches!(click(&lib, path, false, false, 188.), Some(Action::Forget(p)) if p == *path)
+                );
+                assert!(matches!(
+                    click(&lib, path, false, false, 222.),
+                    Some(Action::Recycle(_))
+                ));
+            }
+            assert!(matches!(
+                click(&lib, &child, false, false, 195.),
+                Some(Action::Recycle(_))
+            ));
+            for (linked, search) in [(true, false), (false, true)] {
+                assert!(matches!(
+                    click(&lib, &child, linked, search, 161.),
+                    Some(Action::Recycle(_))
+                ));
+                assert!(
+                    matches!(click(&lib, &source, linked, search, 161.), Some(Action::Forget(p)) if p == source)
+                );
+            }
+            lib.forget(&source).unwrap();
+            assert!(matches!(
+                click(&lib, &source, true, false, 161.),
+                Some(Action::Recycle(_))
+            ));
+            assert!(child.exists() && source.exists() && copied.exists());
+        });
+    }
+
+    #[test]
+    fn menu_does_not_target_only_one_member_of_a_batch() {
+        crate::library::tests::fixture(|dir| {
+            let mut lib = Library::load(&dir.join("cfg"), &dir.join("vault"));
+            let mut files = Files::default();
+            let entries = ["one.txt", "two.txt", "three.txt"].map(|name| {
+                let path = dir.join(name);
+                std::fs::write(&path, b"keep").unwrap();
+                Item::from_path(&lib.collect(&path, None, false, false).unwrap())
+            });
+            files
+                .selected
+                .extend(entries[..2].iter().map(|entry| entry.path.clone()));
+            let mut click = |i: usize, y| {
+                click_menu(
+                    &lib,
+                    false,
+                    &mut files,
+                    &entries[i],
+                    MenuPage::Actions,
+                    &groups::Tiles::new(),
+                    y,
+                )
+            };
+            assert!(matches!(click(0, 195.), Some(Action::Recycle(paths)) if paths.len() == 2));
+            // The ellipsis of an unrelated entry acts on that entry alone.
+            assert!(matches!(click(2, 188.), Some(Action::Restore(p)) if p == entries[2].path));
+        });
+    }
+
+    #[test]
     fn color_menu_marks_selection_and_can_clear_it() {
-        fn click_swatch(ctx: &Context, files: &mut Files, entry: &Item, row: usize) -> Action {
+        fn click_swatch(files: &mut Files, entry: &Item, row: usize) -> Action {
             click_menu(
-                ctx,
+                &Library::default(),
+                false,
                 files,
                 entry,
                 MenuPage::FileColors,
-                &HashMap::new(),
+                &groups::Tiles::new(),
                 19. + 27. * row as f32,
             )
             .expect("color menu action")
         }
 
-        let ctx = Context::default();
         let entries = ["one.txt", "two.txt", "other.txt"].map(|name| Item {
             path: name.into(),
             ..Item::default()
@@ -3142,13 +3249,13 @@ mod tests {
         let selected: HashSet<_> = entries[..2].iter().map(|item| item.path.clone()).collect();
         files.selected = selected.clone();
         let Action::ColorMark(paths, Some(FileColor::Red)) =
-            click_swatch(&ctx, &mut files, &entries[0], 0)
+            click_swatch(&mut files, &entries[0], 0)
         else {
             panic!("expected red file color");
         };
         assert_eq!(paths.into_iter().collect::<HashSet<_>>(), selected);
         let Action::ColorMark(paths, None) =
-            click_swatch(&ctx, &mut files, &entries[2], FILE_COLORS.len())
+            click_swatch(&mut files, &entries[2], FILE_COLORS.len())
         else {
             panic!("expected clear file color");
         };

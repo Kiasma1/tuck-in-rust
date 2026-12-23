@@ -199,8 +199,51 @@ struct Shot {
 }
 type DirectoryReader = std::sync::mpsc::Receiver<std::io::Result<library::DirectoryListing>>;
 
+// Only panel dimensions can change continuously during a resize. A failed
+// write is retried on exit or the next edit, never on every idle frame.
+#[derive(Default, PartialEq, Debug)]
+enum PrefsSave {
+    #[default]
+    Saved,
+    Resizing,
+    RetryOnExit,
+}
+
+impl PrefsSave {
+    fn update(
+        &mut self,
+        mut previous: Prefs,
+        current: &Prefs,
+        pointer_down: bool,
+        dir: &Path,
+    ) -> std::io::Result<()> {
+        if *current != previous {
+            previous.bubble = current.bubble;
+            previous.top_h = current.top_h;
+            if pointer_down && *current == previous {
+                *self = Self::Resizing;
+                return Ok(());
+            }
+            *self = Self::RetryOnExit;
+        } else if pointer_down || *self != Self::Resizing {
+            return Ok(());
+        }
+        self.flush(current, dir)
+    }
+
+    fn flush(&mut self, prefs: &Prefs, dir: &Path) -> std::io::Result<()> {
+        if *self != Self::Saved {
+            *self = Self::RetryOnExit;
+            prefs.write(dir)?;
+            *self = Self::Saved;
+        }
+        Ok(())
+    }
+}
+
 struct App {
     prefs: Prefs,
+    prefs_save: PrefsSave,
     dir: PathBuf,
     sandbox: bool,
     hwnd: isize,
@@ -405,6 +448,7 @@ fn main() -> eframe::Result {
             });
             let mut app = App {
                 prefs,
+                prefs_save: PrefsSave::default(),
                 dir: dir.clone(),
                 sandbox,
                 hwnd,
@@ -596,14 +640,6 @@ fn in_zone(p: Pos2, s: Rect, c: &Prefs) -> bool {
 impl App {
     fn notify(&mut self, s: impl ToString) {
         self.info = Some((s.to_string(), Instant::now()));
-    }
-    fn save(&mut self) {
-        if self.shot.is_some() {
-            return;
-        }
-        if let Err(e) = self.prefs.write(&self.dir) {
-            self.notify(e)
-        }
     }
     fn persist(&mut self) {
         if let Err(e) = self.library.save() {
@@ -957,10 +993,9 @@ impl App {
                 r,
                 &title,
                 &self.items,
-                &self.library.tags,
+                &self.library,
                 results,
                 !self.path.is_empty(),
-                self.library.file_colors(),
             ) {
                 self.file_action(act);
             }
@@ -982,6 +1017,98 @@ fn leaf(p: &Path) -> String {
 #[cfg(test)]
 mod prefs_tests {
     use super::*;
+
+    fn read_settings(dir: &Path) -> Prefs {
+        assert!(dir.join("settings.json").is_file());
+        Prefs::load(dir, |_| panic!("unexpected recovery prompt"))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn panel_resize_writes_only_on_release_including_a_stationary_last_frame() {
+        library::tests::fixture(|dir| {
+            for edge in 0..3 {
+                let root = dir.join(edge.to_string());
+                fs::create_dir(&root).unwrap();
+                let mut save = PrefsSave::default();
+                let mut prefs = Prefs {
+                    edge,
+                    ..Prefs::default()
+                };
+                for i in 1..=120 {
+                    let prev = prefs.clone();
+                    prefs.bubble[edge] = 700. + i as f32;
+                    if edge == 2 {
+                        prefs.top_h = 500. + i as f32;
+                    }
+                    save.update(prev, &prefs, true, &root).unwrap();
+                    assert!(!root.join("settings.json").exists());
+                }
+                save.update(prefs.clone(), &prefs, true, &root).unwrap();
+                assert!(!root.join("settings.json").exists());
+                save.update(prefs.clone(), &prefs, false, &root).unwrap();
+                assert_eq!(read_settings(&root), prefs);
+                // An idle frame and exit must not repeat the write.
+                let path = root.join("settings.json");
+                fs::write(&path, b"sentinel").unwrap();
+                save.update(prefs.clone(), &prefs, false, &root).unwrap();
+                save.flush(&prefs, &root).unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"sentinel");
+            }
+        });
+    }
+
+    #[test]
+    fn resize_never_defers_copy_or_watch_changes_and_double_click_reset() {
+        library::tests::fixture(|dir| {
+            let mut save = PrefsSave::default();
+            let mut prefs = Prefs {
+                bubble: [800., 0., 0.],
+                ..Prefs::default()
+            };
+            save.update(Prefs::default(), &prefs, true, dir).unwrap();
+            let prev = prefs.clone();
+            prefs.copy = true;
+            prefs.bubble[0] += 10.;
+            save.update(prev, &prefs, true, dir).unwrap();
+            assert_eq!(read_settings(dir), prefs);
+            let prev = prefs.clone();
+            prefs.watch = true;
+            save.update(prev, &prefs, true, dir).unwrap();
+            assert_eq!(read_settings(dir), prefs);
+            let prev = prefs.clone();
+            prefs.bubble[0] = 0.;
+            save.update(prev, &prefs, false, dir).unwrap();
+            assert_eq!(read_settings(dir), prefs);
+        });
+    }
+
+    #[test]
+    fn exit_flushes_an_unreleased_resize_and_retries_a_failed_release_once() {
+        library::tests::fixture(|dir| {
+            let mut save = PrefsSave::default();
+            let mut prefs = Prefs {
+                top_h: 640.,
+                ..Prefs::default()
+            };
+            save.update(Prefs::default(), &prefs, true, dir).unwrap();
+            save.flush(&prefs, dir).unwrap();
+            assert_eq!(read_settings(dir), prefs);
+
+            let blocked = dir.join("blocked");
+            fs::create_dir_all(blocked.join("settings.json")).unwrap();
+            let prev = prefs.clone();
+            prefs.top_h = 720.;
+            save.update(prev, &prefs, true, &blocked).unwrap();
+            assert!(save.update(prefs.clone(), &prefs, false, &blocked).is_err());
+            // No failure loop while the destination remains unavailable.
+            save.update(prefs.clone(), &prefs, false, &blocked).unwrap();
+            fs::remove_dir(blocked.join("settings.json")).unwrap();
+            save.flush(&prefs, &blocked).unwrap();
+            assert_eq!(read_settings(&blocked), prefs);
+        });
+    }
 
     #[test]
     fn first_launch_and_saved_copy_are_distinct_from_read_errors() {

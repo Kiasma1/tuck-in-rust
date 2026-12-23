@@ -21,6 +21,15 @@ impl raw_window_handle::HasWindowHandle for App {
     }
 }
 
+fn forget_message(library: &Library, path: &Path) -> String {
+    let detail = if library.has_origin(path) {
+        "移除记录后，将无法通过本程序还原到原位置。"
+    } else {
+        "只移除收纳记录，文件位置保持不变。"
+    };
+    format!("{} 将保留在磁盘上。{detail}", leaf(path))
+}
+
 pub(super) struct RecycleDraft {
     pub(super) paths: Vec<PathBuf>,
     original: Vec<FileIdentity>,
@@ -446,10 +455,7 @@ impl App {
                 }
             }
             Forget(path) => {
-                let msg = format!(
-                    "{} 将保留在磁盘上。移除记录后，将无法通过本程序还原到原位置。",
-                    leaf(&path)
-                );
+                let msg = forget_message(&self.library, &path);
                 if self.confirm("从收纳箱移除", msg) {
                     if let Err(e) = self.library.forget(&path) {
                         self.notify(e)
@@ -982,8 +988,27 @@ impl App {
 }
 
 #[cfg(test)]
-mod recycle_tests {
+mod removal_tests {
     use super::*;
+
+    #[test]
+    fn only_forgetting_a_moved_item_loses_a_restore_record() {
+        library::tests::fixture(|dir| {
+            let mut lib = Library::load(&dir.join("cfg"), &dir.join("vault"));
+            let original = dir.join("draft.txt");
+            fs::write(&original, b"keep").unwrap();
+            let copy = lib.collect(&original, None, true, false).unwrap();
+            let moved = lib.collect(&original, None, false, false).unwrap();
+            assert!(!forget_message(&lib, &copy).contains("还原"));
+            assert!(forget_message(&lib, &moved).contains("还原"));
+            for path in [&copy, &moved] {
+                lib.forget(path).unwrap();
+                assert!(!lib.has_record(path) && !lib.has_origin(path));
+                assert!(lib.forget(path).is_err());
+                assert_eq!(fs::read(path).unwrap(), b"keep");
+            }
+        });
+    }
 
     #[test]
     fn replacing_a_file_with_a_folder_cancels_the_entire_batch() {

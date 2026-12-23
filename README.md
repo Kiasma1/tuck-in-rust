@@ -2,7 +2,7 @@
 
 **把常用文件夹放在屏幕边缘。** 鼠标移到左侧，展开抽屉。悬停看文件，按空格看内容，拖到文件夹里完成归档。
 
-[下载 v1.6.14 · Windows x64 便携包](https://github.com/Kiasma1/tuck-in-rust/releases/download/v1.6.14/Tuck-In-Rust-1.6.14-win-x64.zip) · [发布说明与校验值](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.14) · [从源码构建](#从源码构建) · [反馈问题](https://github.com/Kiasma1/tuck-in-rust/issues)
+[下载 v1.6.15 · Windows x64 便携包](https://github.com/Kiasma1/tuck-in-rust/releases/download/v1.6.15/Tuck-In-Rust-1.6.15-win-x64.zip) · [发布说明与校验值](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.15) · [从源码构建](#从源码构建) · [反馈问题](https://github.com/Kiasma1/tuck-in-rust/issues)
 
 本项目是 [Rain0916/tuck-in（进来）](https://github.com/Rain0916/tuck-in) 的**非官方 Windows 重写版**。界面设计和交互以 [上游 1.6.0](https://github.com/Rain0916/tuck-in/tree/82242761b8a3545d30422a16fe34dbd249272fc5) 为基础，使用 Rust、egui 和 Windows 系统接口重新实现。感谢 **Rain0916** 开源原作及图标、图形和翻译资源。两个项目独立维护，版本号各自演进。
 
@@ -28,6 +28,16 @@
 | 点「＋ 添文件」 | 按设置移动或复制到**收纳箱**。即使从映射目录点这个按钮，目标仍是收纳箱。 |
 | 右键「仅从收纳箱移除」 | 原件保留，收录和还原记录移除。 |
 | 右键「删除到回收站」或按 <kbd>Delete</kbd> | 确认后将实际文件送到 Windows 回收站。搜索结果和映射文件夹里的文件也一样。 |
+
+**右键菜单与「更多」**　单个文件能执行哪些操作，取决于当前收纳箱是否记录了这个文件。在搜索和映射目录中查看同一路径时也适用。
+
+| 当前文件 | 还原到原位置 | 仅从收纳箱移除 |
+| --- | :---: | :---: |
+| 移动收纳，保留原位置记录 | ✓ | ✓ |
+| 复制收纳或只添加标签引用 | — | ✓ |
+| 未单独收录的子项、普通映射文件 | — | — |
+
+右键点击多选中的文件时，菜单会隐藏这两项单文件操作。仅移除记录会保留磁盘上的文件，仍可在所在目录或搜索结果中找到它。
 
 **传输中途停止**　「添文件」、拖入文件夹、自动收纳和单项还原在后台执行。耗时较长时，屏幕底部显示文件名和已处理的项目数。点「停止」或在应用内按 <kbd>Esc</kbd>，当前文件处理完就会停下，已完成的操作保留。传输期间仍可使用其他应用，Tuck In 会暂停其他文件操作。
 
@@ -78,6 +88,10 @@
 ![映射目录中的蓝色和红色标记，以及右上角的新建文件夹按钮](assets/file-colors.png)
 
 </details>
+
+### 调整文件面板大小
+
+拖动面板外边缘调整宽度。抽屉停靠在屏幕顶部时，还可拖动面板底边调整高度。双击对应边缘恢复默认尺寸。拖动时实时显示大小，松开鼠标后保存，正常退出时补存未写入的尺寸。收纳方式和自动收纳开关仍会立即保存。
 
 ### 搜索、预览和日历
 
@@ -145,11 +159,13 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --locked --release --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-cargo test --locked --release --target x86_64-pc-windows-msvc --bin tuck-in
+cargo test --locked --release --target x86_64-pc-windows-msvc --bin tuck-in --test visual
 ```
 
 <details>
 <summary>窗口、托盘、浏览器、文件操作与模型检查</summary>
+
+[界面场景清单](src/visual_cases.rs) 由程序和测试共用。常规测试会检查 37 个场景的唯一性、缺失和错序。窗口测试还会核对实际事件、截图和尺寸。
 
 窗口测试需要可交互的 Windows 桌面。测试使用独立目录和生成的样例文件，捕获应用自己的画面。默认运行 Cargo 编译的程序。如果要核对便携包，可先将环境变量 `TUCK_IN_EXE` 设为解压后 EXE 的绝对路径。
 
@@ -186,7 +202,8 @@ z3 tests/invariants.smt2
 
 | 版本 | 主要变化 |
 | --- | --- |
-| **[1.6.14](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.14)** | HTML 空白复拍和缓存修复、文档更新和 Office 顺序、密集视图缩略图、视频播放提示。区分目录错误和空目录，修复搜索返回、Shift 连选和不必要的重新扫描。 |
+| **[1.6.15](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.15)** | 面板调整大小时松手保存，右键菜单根据收纳和还原记录显示操作。统一 37 个界面测试场景，补充截图及顺序检查。 |
+| [1.6.14](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.14) | HTML 空白复拍和缓存修复、文档更新和 Office 顺序、密集视图缩略图、视频播放提示。区分目录错误和空目录，修复搜索返回、Shift 连选和不必要的重新扫描。 |
 | [1.6.13](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.13) | 自动收纳核对文件身份、识别连续同名文件，保护映射目录与其他收纳箱。按实际结果统计，增加还原核对、中断恢复和配置备份校验。 |
 | [1.6.12](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.12) | 文件后台传输与停止、搜索自动更新、标签改名保留优先级。修复跨日提醒、表格与视频预览、缓存淘汰和应用分组删除。 |
 | [1.6.11](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.11) | 删除前核对文件身份，损坏配置备份恢复，保护其他收纳箱和标签，修复弹窗快捷键、排序后误选和自动收纳重试。 |

@@ -8,45 +8,34 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const CASES: [&str; 37] = [
-    "drawer",
-    "files",
-    "calendar",
-    "settings",
-    "right",
-    "top",
-    "collapsed",
-    "todos",
-    "search",
-    "tags",
-    "organize",
-    "shared",
-    "report",
-    "restored",
-    "hover",
-    "gap",
-    "panel",
-    "blank",
-    "web",
-    "context",
-    "recycle",
-    "retag",
-    "mapped",
-    "folder",
-    "rule-edit",
-    "rule-scan",
-    "rule-applied",
-    "settings-rules",
-    "web-blank",
-    "quick-web-blank",
-    "drag-mapped-preview",
-    "drag-mapped-drop",
-    "external-mapped-preview",
-    "external-mapped-drop",
-    "mapped-new-folder",
-    "nested-new-folder",
-    "mapped-file-colors",
-];
+#[path = "../src/visual_cases.rs"]
+mod visual_cases;
+use visual_cases::CASES;
+
+fn scenes_match(events: &str) -> bool {
+    events
+        .lines()
+        .map(|line| line.split_whitespace().next())
+        .eq(CASES.map(Some))
+}
+
+#[test]
+fn visual_scenes_are_distinct_and_events_must_be_complete_and_ordered() {
+    let mut names = CASES;
+    assert_eq!(
+        names
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        37
+    );
+    assert!(scenes_match(&names.join("\n")));
+    assert!(!scenes_match(&names[1..].join("\n")));
+    names.swap(0, 1);
+    assert!(!scenes_match(&names.join("\n")));
+    names[1] = names[0];
+    assert!(!scenes_match(&names.join("\n")));
+}
 
 fn check_restored_samples(dir: &Path) {
     let data = dir.join("data");
@@ -113,7 +102,10 @@ fn visual_check() {
     assert!(code.success());
     let events = fs::read_to_string(dir.join("events.txt")).unwrap();
     println!("{events}");
-    assert_eq!(events.lines().count(), CASES.len());
+    assert!(
+        scenes_match(&events),
+        "missing or misordered scene: {events}"
+    );
     check_restored_samples(&dir);
     assert!(fs::read_to_string(dir.join("data/重要/山谷旅行.html"))
         .unwrap()
@@ -149,15 +141,17 @@ fn visual_check() {
     ));
     let mut panels = Vec::new();
     for (name, line) in CASES.into_iter().zip(events.lines()) {
-        let mut fields = line.split_whitespace();
-        assert_eq!(fields.next(), Some(name), "unexpected event order: {line}");
+        let mut fields = line.split_whitespace().skip(1);
         assert_eq!(fields.next(), Some("OK"), "{line}");
         assert!(fields.clone().any(|s| s == "pass=true"), "{line}");
-        if !fields.any(|s| s == "2560x1392") {
+        let image = image::open(dir.join(format!("{name}.png")))
+            .unwrap_or_else(|error| panic!("{name}.png: {error}"));
+        let (width, height) = image.dimensions();
+        let size = format!("{width}x{height}");
+        assert!(fields.any(|s| s == size), "{name}.png is {size}: {line}");
+        if (width, height) != (2560, 1392) {
             continue;
         }
-        let image = image::open(dir.join(format!("{name}.png"))).unwrap();
-        assert_eq!(image.dimensions(), (2560, 1392), "{name}");
         let (x, y, w, h) = match name {
             "drawer" => (10, 14, 274, 1364),
             "calendar" => (306, 22, 1080, 1348),

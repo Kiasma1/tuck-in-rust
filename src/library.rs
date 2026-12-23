@@ -688,6 +688,7 @@ fn absent(path: &Path) -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub struct Library {
     pub root: PathBuf,
     pub tags: Vec<Tag>,
@@ -1172,6 +1173,14 @@ impl Library {
         Ok(true)
     }
 
+    pub(crate) fn has_record(&self, path: &Path) -> bool {
+        self.items.iter().any(|item| item.path == path)
+    }
+
+    pub(crate) fn has_origin(&self, path: &Path) -> bool {
+        self.origins.contains_key(path)
+    }
+
     // Pre-1.6.13 entries store only the original path. Bind them to the
     // current object only after the user has checked both paths.
     pub(crate) fn confirm_legacy_restore(
@@ -1479,6 +1488,9 @@ impl Library {
     }
 
     pub fn forget(&mut self, path: &Path) -> Result<(), String> {
+        if !self.has_record(path) {
+            return Err("找不到收纳记录".into());
+        }
         self.edit(|lib| {
             lib.items.retain(|i| i.path != path);
             lib.origins.remove(path);
