@@ -1,4 +1,77 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// A slow drive can hold one synchronous filesystem call even after cancellation.
+// Keep one spare reader, and only the most recent request when both are busy.
+#[derive(Default)]
+pub(super) struct DirectoryReads {
+    wanted: Option<PathBuf>,
+    jobs: Vec<(std::sync::Arc<AtomicBool>, DirectoryReader)>,
+}
+
+impl DirectoryReads {
+    pub(super) fn cancel(&mut self) {
+        self.wanted = None;
+        for (stop, _) in &self.jobs {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn request(&mut self, path: PathBuf) {
+        if self.wanted.as_ref() != Some(&path) {
+            self.cancel();
+            self.wanted = Some(path);
+            self.start_if_ready();
+        }
+    }
+
+    fn poll(&mut self) -> Option<(PathBuf, std::io::Result<library::DirectoryListing>)> {
+        use std::sync::mpsc::TryRecvError;
+        let mut ready = None;
+        self.jobs.retain(|(stop, rx)| {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Disconnected) => Err(std::io::Error::other("目录读取中断")),
+                Err(TryRecvError::Empty) => return true,
+            };
+            if !stop.load(Ordering::Relaxed) {
+                ready = Some(result);
+            }
+            false
+        });
+        if let Some(result) = ready {
+            return Some((self.wanted.take()?, result));
+        }
+        self.start_if_ready();
+        None
+    }
+
+    fn start_if_ready(&mut self) {
+        let Some(path) = self.wanted.as_ref() else {
+            return;
+        };
+        if self.jobs.len() < 2
+            && self
+                .jobs
+                .iter()
+                .all(|(stop, _)| stop.load(Ordering::Relaxed))
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            self.jobs.push((stop.clone(), rx));
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(library::list_dir(&path, || stop.load(Ordering::Relaxed)));
+            });
+        }
+    }
+}
+
+impl Drop for DirectoryReads {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 pub(super) type FileStats = HashMap<PathBuf, std::io::Result<fs::Metadata>>;
 
@@ -283,7 +356,8 @@ impl App {
                         && self.files.active() == (shot.stage == 29)
                 }
                 24 => self.editor.as_ref().is_some_and(|e| e.name == "稿件"),
-                25 => self.tag_scan.as_ref().is_some_and(|plan| {
+                25 => self.tag_scan.as_ref().is_some_and(|review| {
+                    let plan = &review.plan;
                     plan.files == 15
                         && plan.changes.len() == 7
                         && plan.selected() == 6
@@ -383,7 +457,7 @@ impl App {
                 self.view = View::None;
                 self.items.clear();
                 self.path.clear();
-                self.directory = None;
+                self.directory.cancel();
                 self.listed = None;
                 self.files.hide();
             }
@@ -406,7 +480,7 @@ impl App {
                         .unwrap();
                     entries.push(Item::from_path(&path));
                 }
-                self.directory = None;
+                self.directory.cancel();
                 self.listed = None;
                 self.path.clear();
                 self.view = View::Map(0);
@@ -420,7 +494,7 @@ impl App {
                 if n == 35 {
                     self.path.push(self.dir.join("悬停测试/重要/子文件夹"));
                 }
-                self.directory = None;
+                self.directory.cancel();
                 self.listed = None;
                 self.files.hide();
             }
@@ -528,7 +602,7 @@ impl App {
         }
         if matches!(n, 34 | 35)
             && shot.count == frames
-            && self.directory.is_some()
+            && self.directory.wanted.is_some()
             && shot.stage_start.elapsed() < Duration::from_secs(4)
         {
             ctx.request_repaint_after(Duration::from_millis(15));
@@ -570,6 +644,9 @@ impl App {
         if self.shot.is_some() || (self.prefs == prev && self.prefs_save == PrefsSave::Saved) {
             return;
         }
+        if prev.calendar && !self.prefs.calendar {
+            self.calendar.cancel_test();
+        }
         let reset_watch = prev.watch != self.prefs.watch || prev.skip != self.prefs.skip;
         let retrying = self.prefs_save.failed();
         if prev.shortcut != self.prefs.shortcut {
@@ -600,7 +677,7 @@ impl App {
                 .map_err(|e| e.to_string())
         };
         if self.prefs_save.failed() {
-            self.watch = Watch::default();
+            self.watch.reset();
             if let Err(e) = saved {
                 if !retrying || login_changed {
                     self.notify(format!("设置未保存，自动收纳已暂停。{e}"));
@@ -609,7 +686,7 @@ impl App {
             return;
         }
         if reset_watch || retrying {
-            self.watch = Watch::default();
+            self.watch.reset();
             self.watch_tick();
         }
         match saved {
@@ -737,19 +814,10 @@ impl App {
     }
     fn check_data(&mut self) {
         self.poll_transfer();
-        if let Some((folder, rx)) = &self.directory {
-            let result = match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Some(Err(std::io::Error::other("目录读取中断")))
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            };
-            if let Some(result) = result {
-                if self.folder() == Some(folder) {
-                    self.items = self.files.directory.accept(result);
-                }
-                self.directory = None;
+        self.poll_watch();
+        if let Some((folder, result)) = self.directory.poll() {
+            if self.folder() == Some(&folder) {
+                self.items = self.files.directory.accept(result);
             }
         }
         if self.search.poll() && self.view.search_results(&self.path) {
@@ -1377,6 +1445,65 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_requests_bound_slow_reads_and_ignore_late_results_even_on_return() {
+        library::tests::fixture(|base| {
+            let path = base.join("current");
+            fs::create_dir(&path).unwrap();
+            let item = path.join("sample.txt");
+            fs::write(&item, b"keep").unwrap();
+            let mut reads = DirectoryReads::default();
+            // Two blocked filesystem calls. Neither slot may be reused until a reply.
+            let mut replies = Vec::new();
+            for folder in [&path, &base.join("other")] {
+                reads.cancel();
+                reads.wanted = Some(folder.clone());
+                let (tx, rx) = std::sync::mpsc::channel();
+                replies.push(tx);
+                reads.jobs.push((Default::default(), rx));
+            }
+            for n in 0..50 {
+                reads.request(base.join(n.to_string()));
+                assert!(reads.poll().is_none());
+                assert_eq!(reads.jobs.len(), 2);
+            }
+            assert!(reads
+                .jobs
+                .iter()
+                .all(|(stop, _)| stop.load(Ordering::Relaxed)));
+            reads.request(path.clone());
+            replies[0]
+                .send(Err(std::io::Error::other("stale view")))
+                .unwrap();
+            assert!(reads.poll().is_none());
+            assert_eq!(reads.jobs.len(), 2);
+            let start = Instant::now();
+            loop {
+                reads.request(path.clone());
+                if let Some((shown, result)) = reads.poll() {
+                    assert_eq!(shown, path);
+                    assert_eq!(result.unwrap().items[0].path, item);
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            reads.cancel();
+            drop(replies);
+            assert!(reads.poll().is_none() && reads.jobs.is_empty());
+            reads.request(path);
+            assert_eq!(
+                reads.jobs.len(),
+                1,
+                "starts without waiting for another frame"
+            );
+            while reads.poll().is_none() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
 
     fn finish_batch(work: &mut MetadataRefresh) -> FileStats {
         let start = Instant::now();

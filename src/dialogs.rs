@@ -118,6 +118,82 @@ fn copied_name(source: &Path, dest: &Path) -> bool {
             .is_some_and(|s| s.parse::<usize>().is_ok())
 }
 
+pub(super) struct TagReview {
+    pub(super) plan: library::TagScan,
+    captured: Option<Vec<Option<library::FileId>>>,
+    pending: Option<std::sync::mpsc::Receiver<Vec<Option<library::FileId>>>>,
+}
+
+impl TagReview {
+    fn new(plan: library::TagScan) -> Self {
+        let mut review = Self {
+            plan,
+            captured: None,
+            pending: None,
+        };
+        review.check();
+        review
+    }
+
+    fn check(&mut self) {
+        let paths: Vec<_> = self
+            .plan
+            .changes
+            .iter()
+            .map(|row| (self.captured.is_none() || row.selected).then(|| row.path.clone()))
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending = Some(rx);
+        std::thread::spawn(move || {
+            let versions = paths
+                .iter()
+                .map(|p| {
+                    FileIdentity::read(p.as_ref()?)
+                        .filter(|f| !f.stamp.directory)
+                        .map(|f| f.id)
+                })
+                .collect();
+            let _ = tx.send(versions);
+        });
+    }
+
+    // Capture on preview, check again on submit. Only the UI thread commits
+    // after both disk identities and the previewed rule transitions match.
+    fn poll(&mut self, lib: &mut Library) -> Result<Option<usize>, String> {
+        let Some(rx) = self.pending.as_ref() else {
+            return Ok(None);
+        };
+        let current = match rx.try_recv() {
+            Ok(current) => current,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(_) => return Err("文件核对中断，请重新扫描标签".into()),
+        };
+        self.pending = None;
+        let Some(original) = &self.captured else {
+            for (row, id) in self.plan.changes.iter_mut().zip(&current) {
+                row.selected &= id.is_some();
+            }
+            self.captured = Some(current);
+            return Ok(None);
+        };
+        for (i, row) in self
+            .plan
+            .changes
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.selected)
+        {
+            if current[i].is_none() || current[i] != original[i] {
+                return Err(format!(
+                    "{} 已变化或无法访问，未修改标签。请重新扫描",
+                    leaf(&row.path)
+                ));
+            }
+        }
+        lib.apply_scan(&self.plan).map(Some)
+    }
+}
+
 pub(super) struct RecycleDraft {
     pub(super) paths: Vec<PathBuf>,
     original: Vec<FileIdentity>,
@@ -357,7 +433,7 @@ impl App {
         {
             match self.library.change_root(&path) {
                 Ok(()) => {
-                    self.watch = Watch::default();
+                    self.watch.reset();
                     self.metadata.restart(&self.library.items);
                     self.search.invalidate();
                     self.close_panel();
@@ -398,7 +474,7 @@ impl App {
     }
     pub(super) fn reload_files(&mut self, files_may_have_changed: bool) {
         self.files.sync_groups(&mut self.library);
-        self.directory = None;
+        self.directory.cancel();
         self.listed = None;
         if files_may_have_changed {
             self.metadata.discard_pending();
@@ -481,7 +557,7 @@ impl App {
                     ));
                 }
             } else {
-                self.watch = Watch::default();
+                self.watch.reset();
                 self.notify("无法核对桌面变化，将重新记录已有文件。请检查本次拖出的项目。");
             }
         }
@@ -887,16 +963,36 @@ impl App {
             self.notify(e.to_owned());
             return;
         }
-        self.tag_scan = Some(self.library.scan_tags());
+        self.tag_scan = Some(TagReview::new(self.library.scan_tags()));
         if !self.sandbox {
             platform::focus(self.hwnd);
         }
     }
 
     pub(super) fn tag_scan_ui(&mut self, ui: &mut Ui, screen: Rect) {
-        let Some(mut scan) = self.tag_scan.take() else {
+        let Some(mut review) = self.tag_scan.take() else {
             return;
         };
+        match review.poll(&mut self.library) {
+            Ok(Some(count)) => {
+                self.files.hide();
+                self.refresh();
+                self.notify(format!("已更新 {count} 个文件的标签"));
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.metadata.restart(&self.library.items);
+                self.notify(e);
+                return;
+            }
+        }
+        let busy = review.pending.is_some();
+        if busy {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+        let eligible = |i: usize| review.captured.as_ref().is_none_or(|ids| ids[i].is_some());
+        let scan = &mut review.plan;
         let r = at(
             screen.center(),
             (screen.width() - 28.).min(632.),
@@ -910,6 +1006,7 @@ impl App {
         shadow(&p, r, 18, 60);
         panel(&p, r, 18, gray(28), 40);
         let n = scan.changes.len();
+        let valid = (0..n).filter(|&i| eligible(i)).count();
         left_text(&p, pos2(x, y + 29.), "重新扫描标签", 17., true, 244);
         let counts = format!(
             "已扫描 {} 个文件   ·   {} 个无需调整",
@@ -952,24 +1049,25 @@ impl App {
             24,
         );
         let mut selected = scan.selected();
-        if n > 0
+        if valid > 0
+            && !busy
             && button_activated(&hit(
                 ui,
                 rect(x, head.top(), old - x, head.height()),
                 "select-tags",
             ))
         {
-            for row in &mut scan.changes {
-                row.selected = selected != n;
+            for (i, row) in scan.changes.iter_mut().enumerate() {
+                row.selected = eligible(i) && selected != valid;
             }
-            selected = if selected == n { 0 } else { n };
+            selected = scan.selected();
         }
         let cy = head.center().y;
         check(
             &p,
             pos2(x + 20., cy),
-            n > 0 && selected == n,
-            selected > 0 && selected < n,
+            valid > 0 && selected == valid,
+            selected > 0 && selected < valid,
         );
         for (xx, title) in [(x + 40., "文件名"), (old, "原标签"), (new, "新标签")] {
             left_text(&p, pos2(xx, cy), title, 11.5, true, 165);
@@ -1001,7 +1099,7 @@ impl App {
                         let row = &mut scan.changes[i];
                         let (line, resp) =
                             ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::click());
-                        if button_activated(&resp) {
+                        if !busy && eligible(i) && button_activated(&resp) {
                             row.selected = !row.selected;
                         }
                         let p = ui.painter();
@@ -1019,6 +1117,11 @@ impl App {
                             false,
                             ink,
                         );
+                        if !eligible(i) {
+                            left_text(p, pos2(old, cy), "无法核对，已跳过", 12., false, 175);
+                            resp.on_hover_text(row.path.display().to_string());
+                            continue;
+                        }
                         let from = if row.from.is_empty() {
                             "未分类"
                         } else {
@@ -1073,7 +1176,11 @@ impl App {
             left_text(
                 &p,
                 pos2(x, bar),
-                format!("已选 {selected} / {n} 项"),
+                if valid < n {
+                    format!("已选 {selected} / {valid} 项 · 已跳过 {} 项", n - valid)
+                } else {
+                    format!("已选 {selected} / {n} 项")
+                },
                 12.,
                 false,
                 193,
@@ -1097,21 +1204,17 @@ impl App {
                 ui,
                 at(pos2(r.right() - 84., bar), 124., 32.),
                 "apply-scan",
-                &format!("应用 {selected} 项"),
-                selected > 0,
+                &if busy {
+                    "正在核对…".to_owned()
+                } else {
+                    format!("应用 {selected} 项")
+                },
+                selected > 0 && !busy,
             )
         {
-            match self.library.apply_scan(&scan) {
-                Ok(count) => {
-                    self.files.hide();
-                    self.refresh();
-                    self.notify(format!("已更新 {count} 个文件的标签"));
-                    return;
-                }
-                Err(e) => self.notify(e),
-            }
+            review.check();
         }
-        self.tag_scan = Some(scan);
+        self.tag_scan = Some(review);
     }
     pub fn settings_ui(&mut self, ui: &mut Ui, s: Rect) {
         use settings::Action::*;
@@ -1156,6 +1259,95 @@ impl App {
 #[cfg(test)]
 mod removal_tests {
     use super::*;
+
+    #[test]
+    fn stale_records_do_not_block_other_tag_changes() {
+        library::tests::fixture(|dir| {
+            let mut lib = Library::load(&dir.join("cfg"), &dir.join("vault"));
+            let paths = ["a.pdf", "b.pdf"].map(|x| dir.join(x));
+            for p in &paths {
+                fs::write(p, "old").unwrap();
+            }
+            lib.tag_references(&paths, "重要工作").unwrap();
+            fs::rename(&paths[0], dir.join("away")).unwrap();
+            let mut review = TagReview::new(lib.scan_tags());
+            let start = Instant::now();
+            for expected in [None, Some(1)] {
+                loop {
+                    let result = review.poll(&mut lib).unwrap();
+                    if review.pending.is_none() {
+                        assert_eq!(result, expected);
+                        break;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(review.plan.selected(), 1);
+                if expected.is_none() {
+                    review.check();
+                }
+            }
+            assert!(lib
+                .items
+                .iter()
+                .any(|i| i.path == paths[0] && i.tag == "重要工作"));
+            assert!(lib
+                .items
+                .iter()
+                .any(|i| i.path == paths[1] && i.tag == "文档资料"));
+        });
+    }
+
+    #[test]
+    fn tag_review_rechecks_selected_identity_and_kind_before_committing() {
+        fn wait(review: &mut TagReview, lib: &mut Library) -> Result<Option<usize>, String> {
+            let start = Instant::now();
+            loop {
+                let status = review.poll(lib)?;
+                if review.pending.is_none() {
+                    return Ok(status);
+                }
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        for mode in ["missing", "file", "dir", "unchanged", "unselected"] {
+            crate::library::tests::fixture(|dir| {
+                let cfg = dir.join("cfg");
+                let mut lib = Library::load(&cfg, &dir.join("vault"));
+                let paths = ["a.pdf", "b.pdf"].map(|x| dir.join(x));
+                for p in &paths {
+                    fs::write(p, "old").unwrap();
+                }
+                lib.tag_references(&paths, "重要工作").unwrap();
+                let mut review = TagReview::new(lib.scan_tags());
+                assert!(wait(&mut review, &mut lib).unwrap().is_none());
+                let changed = review.plan.changes[0].path.clone();
+                if mode != "unchanged" {
+                    fs::rename(&changed, dir.join("old")).unwrap();
+                    match mode {
+                        "dir" => fs::create_dir(&changed).unwrap(),
+                        "file" => fs::write(&changed, "new").unwrap(),
+                        "unselected" => review.plan.changes[0].selected = false,
+                        _ => (),
+                    }
+                }
+                review.check();
+                let result = wait(&mut review, &mut lib);
+                match mode {
+                    "unchanged" => assert_eq!(result, Ok(Some(2))),
+                    "unselected" => assert_eq!(result, Ok(Some(1))),
+                    _ => {
+                        assert!(result.is_err());
+                        assert!(Library::load(&cfg, &dir.join("vault"))
+                            .items
+                            .iter()
+                            .all(|i| i.tag == "重要工作"));
+                    }
+                }
+            });
+        }
+    }
 
     #[test]
     fn only_forgetting_a_moved_item_loses_a_restore_record() {

@@ -645,13 +645,11 @@ fn body_contents(
         let r = line(ui, 30.);
         let s = t("calTestRemind");
         let w = text_width(ui, &s, 12.) + 28.;
-        if button(
-            ui,
-            rect(r.right() - w, r.top(), w, 30.),
-            "test-alert",
-            &s,
-            false,
-        ) {
+        let test = rect(r.right() - w, r.top(), w, 30.);
+        if !p.calendar {
+            panel(ui.painter(), test, 8, white(6), 15);
+            center_text(ui.painter(), test.center(), &s, 12., false, 100);
+        } else if button(ui, test, "test-alert", &s, false) {
             out = Some(Action::Test);
         }
     });

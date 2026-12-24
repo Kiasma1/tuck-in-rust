@@ -306,6 +306,13 @@ impl Calendar {
         }
     }
 
+    pub(super) fn cancel_test(&mut self) {
+        self.queue.retain(|t| t.id != 0);
+        if self.shown.is_some_and(|(id, _)| id == 0) {
+            self.shown = None;
+        }
+    }
+
     pub fn test_reminder(&mut self) {
         let now = Local::now();
         self.queue.retain(|t| t.id != 0);
@@ -1432,6 +1439,27 @@ mod tests {
             );
             assert_eq!(c.queue.len(), 2);
             assert_eq!(c.queue[1].text, "Sun");
+        });
+    }
+
+    #[test]
+    fn disabling_calendar_cancels_the_demo_without_losing_a_real_alert() {
+        crate::library::tests::fixture(|dir| {
+            let mut cal = Calendar::load(dir);
+            let now: NaiveDateTime = "2026-12-31T23:58:00".parse().unwrap();
+            cal.add("2026-12-31".into(), "保留".into(), "23:57".into());
+            cal.poll_reminder(now, true);
+            cal.test_reminder();
+            cal.shown = Some((0, 1.0));
+            cal.cancel_test();
+            assert!(cal.shown.is_none());
+            assert!(cal.poll_reminder(now + TimeDelta::days(1), true).is_none());
+            assert_eq!(
+                cal.poll_reminder(now + TimeDelta::days(1), false)
+                    .unwrap()
+                    .text,
+                "保留"
+            );
         });
     }
 

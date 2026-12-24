@@ -23,8 +23,15 @@ use std::{
 pub enum Content {
     Picture(TextureHandle, u32),
     Text(String),
+    Directory {
+        text: String,
+        truncated: bool,
+        partial: bool,
+    },
     Sheet(Vec<Vec<String>>),
     BlankWeb,
+    Retrying,
+    Unavailable,
     Other,
 }
 enum Decoded {
@@ -264,6 +271,8 @@ pub struct Cache {
     requests: HashMap<Key, Demand>,
     loaded: HashMap<Key, (u64, Content)>,
     web_misses: HashSet<Key>,
+    // Keep small failure records separate from evictable image textures.
+    paused_web: HashSet<Key>,
     retry: HashMap<Key, (Instant, Duration)>,
     keep: HashSet<Key>,
     stamps: HashMap<Key, Option<Stamp>>,
@@ -391,6 +400,7 @@ impl Cache {
             requests: HashMap::new(),
             loaded: HashMap::new(),
             web_misses: HashSet::new(),
+            paused_web: HashSet::new(),
             retry: HashMap::new(),
             keep: HashSet::new(),
             stamps: HashMap::new(),
@@ -422,6 +432,7 @@ impl Cache {
         self.revision += 1;
         self.loaded.clear();
         self.web_misses.clear();
+        self.paused_web.clear();
         self.retry.clear();
         self.stamps.clear();
         self.requests.clear();
@@ -465,6 +476,9 @@ impl Cache {
                 current.insert(key.clone());
             }
             // Keep the fallback visible until the replacement is ready.
+            if self.paused_web.contains(key) {
+                return false;
+            }
             if self.loaded.contains_key(key) {
                 let Some(&(deadline, _)) = self.retry.get(key) else {
                     return false;
@@ -529,7 +543,9 @@ impl Cache {
             .collect();
         for key in victims {
             self.loaded.remove(&key);
-            self.stamps.remove(&key);
+            if !self.paused_web.contains(&key) {
+                self.stamps.remove(&key);
+            }
             self.retry.remove(&key);
         }
     }
@@ -557,6 +573,7 @@ impl Cache {
                             if candidate.path == key.path && *version == old {
                                 self.loaded.remove(candidate);
                                 self.retry.remove(candidate);
+                                self.paused_web.remove(candidate);
                                 return false;
                             }
                             true
@@ -577,14 +594,22 @@ impl Cache {
             let Some(data) = data.filter(|_| accept && key.revision == self.revision) else {
                 continue;
             };
-            let retry = matches!(data, Decoded::Retry);
+            let web = matches!(key.render, Render::Web | Render::WebZoom);
+            let retry = matches!(
+                data,
+                Decoded::Retry
+                    | Decoded::Ready(
+                        Content::Unavailable | Content::Directory { partial: true, .. }
+                    )
+            );
             let content = match data {
                 Decoded::WebMiss => {
                     self.web_misses.insert(key);
                     ctx.request_repaint();
                     continue;
                 }
-                Decoded::Retry => Content::Other,
+                Decoded::Retry if web => Content::Other,
+                Decoded::Retry => Content::Retrying,
                 Decoded::Pixels(p, n) => Content::Picture(
                     ctx.load_texture("file-preview", p, TextureOptions::LINEAR),
                     n,
@@ -592,8 +617,26 @@ impl Cache {
                 Decoded::Ready(c) => c,
             };
             self.web_misses.remove(&key);
-            let previous = self.retry.remove(&key);
-            if retry {
+            let previous = self.retry.remove(&key).filter(|(_, delay)| {
+                !delay.is_zero() && self.stamps.get(&key).is_none_or(|old| *old == stamp)
+            });
+            if retry && web && previous.is_some() {
+                // One initial job and one delayed retry per source version.
+                // A script-only page can hide the marker in every capture.
+                if self.paused_web.len() >= 512 {
+                    if let Some(old) = self
+                        .paused_web
+                        .iter()
+                        .find(|k| !self.keep.contains(*k))
+                        .cloned()
+                    {
+                        self.paused_web.remove(&old);
+                        self.loaded.remove(&old);
+                        self.stamps.remove(&old);
+                    }
+                }
+                self.paused_web.insert(key.clone());
+            } else if retry {
                 let delay = previous
                     .map_or(Duration::from_secs(3), |(_, delay)| delay * 4)
                     .min(Duration::from_secs(60));
@@ -648,7 +691,9 @@ impl Cache {
                 };
             }
             // A failed render falls back to text, using the limit for the view.
-            if !matches!(self.loaded.get(&key), Some((_, Content::Other))) {
+            if !self.paused_web.contains(&key)
+                && !matches!(self.loaded.get(&key), Some((_, Content::Other)))
+            {
                 return self.ensure(key, Lane::Web, priority);
             }
             self.ensure(key, Lane::Web, priority);
@@ -672,6 +717,37 @@ impl Cache {
             }
         };
         self.ensure(self.key(item, render), lane, priority)
+    }
+
+    pub(super) fn web_paused(&self, item: &Item) -> bool {
+        !self.paused_web.is_empty()
+            && !item.is_dir
+            && html(&item.path)
+            && [Render::Web, Render::WebZoom]
+                .into_iter()
+                .any(|render| self.paused_web.contains(&self.key(item, render)))
+    }
+
+    pub(super) fn retry_now(&mut self, item: &Item, page: u32) {
+        for render in [
+            Render::Web,
+            Render::WebZoom,
+            Render::Card,
+            Render::Full(page),
+        ] {
+            let key = self.key(item, render);
+            let immediate = (Instant::now(), Duration::ZERO);
+            if self.paused_web.remove(&key) {
+                // Keep the text fallback during an explicit retry, including
+                // after the original web texture slot was evicted.
+                self.loaded
+                    .entry(key.clone())
+                    .or_insert((self.clock, Content::Other));
+                self.retry.insert(key, immediate);
+            } else if let Some(deadline) = self.retry.get_mut(&key) {
+                *deadline = immediate;
+            }
+        }
     }
 
     fn ensure(&mut self, key: Key, lane: Lane, priority: Priority) -> Option<&Content> {
@@ -1001,6 +1077,7 @@ fn is_text(suffix: &str) -> bool {
 fn read_failure(e: std::io::Error) -> Option<Decoded> {
     use std::io::ErrorKind::*;
     match e.kind() {
+        PermissionDenied | NotFound => Some(Decoded::Ready(Content::Unavailable)),
         InvalidInput | InvalidData | UnexpectedEof | Unsupported | IsADirectory | NotADirectory => {
             None
         }
@@ -1017,18 +1094,46 @@ fn probe_failure(path: &Path) -> Option<Decoded> {
         .and_then(read_failure)
 }
 
+fn directory_preview(
+    entries: impl Iterator<Item = std::io::Result<String>>,
+    limit: usize,
+) -> Content {
+    let mut names = Vec::new();
+    let mut partial = false;
+    let mut truncated = false;
+    for (index, entry) in entries.take(limit + 1).enumerate() {
+        if index == limit {
+            truncated = true;
+            partial |= entry.is_err();
+            break;
+        }
+        match entry {
+            Ok(name) => names.push(name),
+            Err(_) => partial = true,
+        }
+    }
+    if names.is_empty() && partial {
+        return Content::Unavailable;
+    }
+    names.sort();
+    Content::Directory {
+        text: names.join("\n"),
+        partial,
+        truncated,
+    }
+}
+
 fn decode(key: &Key, size: u64) -> Option<Decoded> {
     let path = &key.path;
     let big = matches!(key.render, Render::Full(_));
     if key.directory {
-        let mut entries = std::fs::read_dir(path)
-            .ok()?
-            .take(if big { 500 } else { 4 })
-            .flatten()
-            .map(|f| f.file_name().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        entries.sort();
-        return Some(Decoded::Ready(Content::Text(entries.join("\n"))));
+        return Some(Decoded::Ready(match std::fs::read_dir(path) {
+            Ok(entries) => directory_preview(
+                entries.map(|entry| entry.map(|f| f.file_name().to_string_lossy().into_owned())),
+                if big { 500 } else { 4 },
+            ),
+            Err(_) => Content::Unavailable,
+        }));
     }
     let suffix = ext(path);
     let content = match suffix.as_str() {
@@ -1599,6 +1704,7 @@ pub mod media {
         pub duration: i64,
         pub failed: bool,
         pub video_issue: Option<VideoIssue>,
+        reset_picture: bool,
         pub image: Option<ColorImage>,
     }
     pub struct Playback {
@@ -1653,7 +1759,7 @@ pub mod media {
                         break;
                     }
                 };
-                if data.video_issue.is_some() {
+                if data.video_issue.is_some() || data.reset_picture && data.image.is_none() {
                     self.picture = None;
                 } else if let Some(i) = data.image.take() {
                     if let Some(texture) = &mut self.picture {
@@ -1728,6 +1834,7 @@ pub mod media {
             drop(commands);
             let duration = session.NaturalDuration()?.Duration;
             let mut seek = Ok(());
+            let mut reset_picture = false;
             match cmd {
                 None => (),
                 Some(Cmd::Toggle) => {
@@ -1736,6 +1843,7 @@ pub mod media {
                     } else {
                         if duration > 0 && session.Position()?.Duration >= duration - 100000 {
                             session.SetPosition(TimeSpan { Duration: 0 })?;
+                            reset_picture = true;
                             if let Some(v) = &mut stream {
                                 seek = v.seek(0);
                             }
@@ -1746,6 +1854,7 @@ pub mod media {
                 Some(Cmd::Seek(f)) => {
                     let target = (duration as f64 * f as f64) as i64;
                     session.SetPosition(TimeSpan { Duration: target })?;
+                    reset_picture = true;
                     if let Some(v) = &mut stream {
                         seek = v.seek(target);
                     }
@@ -1772,6 +1881,7 @@ pub mod media {
                         duration,
                         failed: false,
                         video_issue,
+                        reset_picture,
                         image,
                     })
                     .is_err()
@@ -1791,7 +1901,9 @@ pub mod media {
         reader: IMFSourceReader,
         last: i64,
         done: bool,
-        presented: bool,
+        // Decoder capability over the stream's lifetime. A successful seek
+        // has its own picture boundary, even when it immediately reaches EOF.
+        decoded_any: bool,
     }
     const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     impl Video {
@@ -1810,7 +1922,7 @@ pub mod media {
                     reader,
                     last: -1,
                     done: false,
-                    presented: false,
+                    decoded_any: false,
                 })
             }
         }
@@ -1848,7 +1960,7 @@ pub mod media {
                     if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                         self.done = true;
                         if sample.is_none() {
-                            return if self.presented {
+                            return if self.decoded_any {
                                 Ok(None)
                             } else {
                                 Err(VideoIssue::Decode)
@@ -1896,7 +2008,7 @@ pub mod media {
                         }
                     }
                     let _ = buf.Unlock();
-                    self.presented = true;
+                    self.decoded_any = true;
                     return Ok(Some(ColorImage {
                         size: [a, b],
                         pixels: out,
@@ -1904,6 +2016,37 @@ pub mod media {
                 }
             }
             Ok(None)
+        }
+    }
+
+    #[test]
+    fn seek_to_eof_discards_the_previous_picture_and_backward_seek_still_works() {
+        let ctx = Context::default();
+        let (tx, frames) = mpsc::sync_channel(1);
+        let mut player = Playback {
+            cmd: Arc::default(),
+            frames,
+            data: FrameData::default(),
+            picture: None,
+        };
+        for (seek, picture, position, visible) in [
+            (false, true, 300, true),
+            (false, false, 310, true),
+            (true, false, 1000, false),
+            (false, false, 1000, false),
+            (true, true, 100, true),
+        ] {
+            tx.send(FrameData {
+                reset_picture: seek,
+                image: picture.then(|| ColorImage::new([1, 1], egui::Color32::WHITE)),
+                position,
+                duration: 1000,
+                ..FrameData::default()
+            })
+            .unwrap();
+            player.poll(&ctx);
+            assert_eq!(player.picture.is_some(), visible);
+            assert!(player.data.video_issue.is_none() && !player.data.failed);
         }
     }
 
@@ -1987,6 +2130,7 @@ pub mod media {
             failed: false,
             image: None,
             video_issue: issue,
+            reset_picture: false,
         };
         let mut player = Playback {
             cmd: Arc::default(),
@@ -3085,6 +3229,10 @@ mod tests {
                 load();
                 cache.poll(&ctx);
                 assert_eq!(cache.retry[&key].1.as_secs(), 3, "{suffix}");
+                assert!(matches!(
+                    &cache.loaded[&key].1,
+                    Content::Retrying | Content::Unavailable
+                ));
                 cache.get(&item, page);
                 cache.finish_frame(&ctx);
                 assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
@@ -3109,6 +3257,72 @@ mod tests {
                     ("pdf", Content::Other) => true,
                     _ => false,
                 });
+            }
+        });
+    }
+
+    #[test]
+    fn directory_preview_marks_partial_and_truncated_results_and_stops_at_the_limit() {
+        for n in [0, 1, 500, 501, 5000] {
+            let reads = std::cell::Cell::new(0);
+            let entries = (0..n).map(|i| {
+                reads.set(reads.get() + 1);
+                Ok(format!("entry-{i}"))
+            });
+            let Content::Directory {
+                text,
+                partial,
+                truncated,
+            } = directory_preview(entries, 500)
+            else {
+                panic!("expected a directory preview");
+            };
+            assert_eq!(reads.get(), n.min(501));
+            assert_eq!(text.lines().count(), n.min(500));
+            assert_eq!(truncated, n > 500);
+            assert!(!partial);
+        }
+        let missing = || Err(std::io::ErrorKind::PermissionDenied.into());
+        assert!(matches!(
+            directory_preview([missing()].into_iter(), 4),
+            Content::Unavailable
+        ));
+        let entries = [Ok("A".to_owned()), missing(), Ok("B".to_owned())];
+        assert!(matches!(directory_preview(entries.into_iter(), 4),
+            Content::Directory { text, partial: true, truncated: false } if text == "A\nB"));
+    }
+
+    #[test]
+    fn inaccessible_folder_can_retry_without_a_changed_stamp() {
+        crate::library::tests::fixture(|dir| {
+            let path = dir.join("folder");
+            let item = Item {
+                is_dir: true,
+                path: path.clone(),
+                ..Item::default()
+            };
+            let ctx = Context::default();
+            let (mut cache, tx) = Cache::channel();
+            let key = cache.key(&item, Render::Full(0));
+            for available in [false, true] {
+                if available {
+                    std::fs::create_dir(&path).unwrap();
+                    cache.retry_now(&item, 0);
+                }
+                cache.get(&item, Some(0));
+                cache.finish_frame(&ctx);
+                assert!(cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+                let (result, stamp, _) = load_preview(&key, None, Lane::QuickLook, &|| false);
+                tx.send((key.clone(), result, stamp)).unwrap();
+                cache.poll(&ctx);
+                assert_eq!(cache.retry.contains_key(&key), !available);
+                if available {
+                    assert!(
+                        matches!(&cache.loaded[&key].1, Content::Directory { text, .. } if text.is_empty())
+                    );
+                } else {
+                    assert!(matches!(&cache.loaded[&key].1, Content::Unavailable));
+                }
             }
         });
     }
@@ -3139,6 +3353,52 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses a local browser to reproduce a hidden paint marker"]
+    fn html_css_thumbnail_stops_after_hidden_body_retry() {
+        crate::library::tests::fixture(|dir| {
+            let path = dir.join("hidden.html");
+            std::fs::write(
+                &path,
+                "<!doctype html><style>body{display:none}</style><body>waiting</body>",
+            )
+            .unwrap();
+            let item = Item::from_path(&path);
+            let ctx = Context::default();
+            let (mut cache, tx) = Cache::channel();
+            let key = cache.key(&item, Render::Web);
+            for pass in 0..2 {
+                cache.get(&item, None);
+                cache.finish_frame(&ctx);
+                assert!(cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+                let (decoded, stamp, _) = load_preview(&key, None, Lane::Web, &|| false);
+                assert!(matches!(decoded, Some(Decoded::Retry)));
+                tx.send((key.clone(), decoded, stamp)).unwrap();
+                cache.poll(&ctx);
+                if pass == 0 {
+                    cache.retry.get_mut(&key).unwrap().0 = Instant::now();
+                }
+            }
+            assert!(cache.web_paused(&item));
+            cache.get(&item, Some(0));
+            cache.finish_frame(&ctx);
+            assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+            std::fs::write(
+                &path,
+                "<!doctype html><body style='background:blue'>loaded</body>",
+            )
+            .unwrap();
+            cache.retry_now(&item, 0);
+            cache.get(&item, Some(0));
+            cache.finish_frame(&ctx);
+            assert!(cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+            assert!(matches!(
+                load_preview(&key, None, Lane::Web, &|| false).0,
+                Some(Decoded::Pixels(..))
+            ));
+        });
+    }
+
+    #[test]
     fn web_retries_transient_errors_only_while_visible_and_preserves_fallback() {
         let ctx = Context::default();
         let (mut cache, tx) = Cache::channel();
@@ -3160,18 +3420,39 @@ mod tests {
         let key = cache.key(item, Render::Web);
         cache.get(item, None);
         cache.finish_frame(&ctx);
-        for seconds in [3, 12, 48, 60, 60] {
+        for attempt in 1..=2 {
             tx.send((key.clone(), Some(Decoded::Retry), None)).unwrap();
             cache.poll(&ctx);
-            assert_eq!(cache.retry[&key].1.as_secs(), seconds);
             cache.get(item, None);
             cache.finish_frame(&ctx);
             assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
-            cache.retry.get_mut(&key).unwrap().0 = Instant::now();
+            if attempt == 1 {
+                assert_eq!(cache.retry[&key].1.as_secs(), 3);
+                cache.retry.get_mut(&key).unwrap().0 = Instant::now();
+            } else {
+                assert!(cache.web_paused(item) && !cache.retry.contains_key(&key));
+                let text = cache.key(item, Render::Full(0));
+                cache
+                    .loaded
+                    .insert(text, (0, Content::Text("fallback".into())));
+                for _ in 0..3 {
+                    assert!(
+                        matches!(cache.get(item, Some(0)), Some(Content::Text(s)) if s == "fallback")
+                    );
+                    cache.finish_frame(&ctx);
+                    assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+                }
+                cache.loaded.remove(&key);
+                cache.retry_now(item, 0);
+                assert!(!cache.web_paused(item));
+            }
             cache.request(item, None, Priority::Nearby);
             cache.finish_frame(&ctx);
             assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
-            cache.get(item, Some(0));
+            let content = cache.get(item, Some(0));
+            if attempt == 2 {
+                assert!(matches!(content, Some(Content::Text(s)) if s == "fallback"));
+            }
             cache.finish_frame(&ctx);
             assert!(cache.scheduler.0.lock().unwrap().wanted.contains(&key));
             assert!(matches!(cache.loaded[&key].1, Content::Other));
@@ -3182,6 +3463,39 @@ mod tests {
         cache.poll(&ctx);
         assert!(cache.retry.is_empty());
         assert!(matches!(cache.get(item, None), Some(Content::Picture(..))));
+    }
+
+    #[test]
+    fn paused_web_capture_resumes_on_source_change_even_after_texture_eviction() {
+        crate::library::tests::fixture(|dir| {
+            let path = dir.join("hidden.html");
+            std::fs::write(&path, "<body style='display:none'>test").unwrap();
+            let item = Item::from_path(&path);
+            let ctx = Context::default();
+            let (mut cache, _) = Cache::channel();
+            let key = cache.key(&item, Render::Web);
+            cache.use_disk(dir.join("preview-cache-v1"));
+            cache.paused_web.insert(key.clone());
+            cache.stamps.insert(key.clone(), Stamp::read(&path));
+            cache.loaded.insert(key.clone(), (0, Content::Other));
+            cache.trim(key.render.bucket(), 0);
+            assert!(!cache.loaded.contains_key(&key));
+            cache.get(&item, None);
+            cache.finish_frame(&ctx);
+            assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+            std::fs::write(path, "<body>new visible source").unwrap();
+            let start = Instant::now();
+            while cache.web_paused(&item) {
+                cache.get(&item, None);
+                cache.finish_frame(&ctx);
+                cache.poll(&ctx);
+                assert!(start.elapsed() < Duration::from_secs(6));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cache.get(&item, None);
+            cache.finish_frame(&ctx);
+            assert!(cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+        });
     }
 
     #[test]

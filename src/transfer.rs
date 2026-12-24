@@ -1,23 +1,183 @@
 //! Desktop intake and portable preferences. Neither the vault nor its origin
 //! records are part of an exported preferences file.
 use super::*;
-use library::path_key;
+use library::{path_key, DesktopRules};
 use organize::{FileIdentity, Outcome};
-use std::{collections::HashSet, io::Write};
+use std::{
+    collections::HashSet,
+    io::Write,
+    sync::{mpsc, Arc},
+};
 
 const MAX_ATTEMPTS: u8 = 4;
 
-#[derive(Default)]
-pub(super) struct Watch {
+type Arrivals = Vec<(PathBuf, FileIdentity)>;
+type Known = HashMap<PathBuf, Option<(FileIdentity, u8)>>;
+
+#[derive(Default, Clone)]
+struct Observations {
     // A settled name stays excluded until it disappears. For active candidates
     // the identity must remain unchanged over three consecutive polls.
-    known: HashMap<PathBuf, Option<(FileIdentity, u8)>>,
+    known: Arc<Known>,
     ready: bool,
+    desktop: Option<(PathBuf, library::FileId)>,
+}
+
+fn desktop_path(dir: &Path, sandbox: bool) -> Option<PathBuf> {
+    if sandbox {
+        Some(dir.join("Desktop"))
+    } else {
+        dirs::desktop_dir()
+    }
+}
+
+#[derive(PartialEq)]
+struct Scope {
+    dir: PathBuf,
+    sandbox: bool,
+    skip: bool,
+    rules: DesktopRules,
+}
+
+impl Scope {
+    fn new(dir: &Path, sandbox: bool, skip: bool, lib: &Library) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            sandbox,
+            skip,
+            rules: DesktopRules::new(lib),
+        }
+    }
+
+    // Resolve both locations on the worker. A redirected or replaced desktop
+    // needs a fresh baseline, even when it still has the old display name.
+    fn scan(&self, mut state: Observations) -> Option<(Observations, Arrivals)> {
+        let base = desktop_path(&self.dir, self.sandbox)?;
+        let shared = if self.sandbox {
+            self.dir.join("PublicDesktop")
+        } else {
+            library::public_desktop()?
+        };
+        let real = fs::canonicalize(&base).ok()?;
+        let public = fs::canonicalize(&shared).ok()?;
+        if library::same_or_child(&real, &public) {
+            return None;
+        }
+        let id = FileIdentity::directory_id(&real).ok()?;
+        let desktop = (real, id);
+        if state.desktop.as_ref() != Some(&desktop) {
+            state = Observations {
+                desktop: Some(desktop),
+                ..Default::default()
+            };
+        }
+        // Reject partial listings. After an error the next success establishes
+        // a new baseline instead of collecting an entire reconnected drive.
+        let paths = fs::read_dir(&base)
+            .ok()?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<std::io::Result<_>>()
+            .ok()?;
+        let mut arrivals = state.poll(paths, FileIdentity::read);
+        if !arrivals.is_empty() {
+            let allowed: HashSet<_> = self
+                .rules
+                .scan(
+                    &base,
+                    self.skip,
+                    &self.dir,
+                    std::env::current_exe().ok().as_deref(),
+                )
+                .ok()?
+                .into_iter()
+                .filter(|r| r.reason.is_none() && !r.is_dir)
+                .map(|r| r.path)
+                .collect();
+            arrivals.retain(|(path, _)| allowed.contains(path));
+        }
+        let current = fs::canonicalize(&base).ok()?;
+        if FileIdentity::directory_id(&current).ok()? != id
+            || library::same_or_child(&current, &fs::canonicalize(shared).ok()?)
+        {
+            return None;
+        }
+        Some((state, arrivals))
+    }
+}
+
+struct RunningScan {
+    rx: mpsc::Receiver<(Scope, Observations, Arrivals)>,
+    stale: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Watch {
+    state: Observations,
+    running: Option<RunningScan>,
 }
 
 impl Watch {
+    fn invalidate(&mut self) {
+        if let Some(task) = &mut self.running {
+            task.stale = true;
+        }
+    }
+
+    // Retain the receiver until even a very slow scan returns. Toggling
+    // settings repeatedly cannot start several scans of an offline drive.
+    pub(super) fn reset(&mut self) {
+        self.invalidate();
+        if self.state.ready || !self.state.known.is_empty() {
+            self.state = Observations::default();
+        }
+    }
+
+    // Take the initial baseline while Settings is open. Later observations
+    // wait for the drawer to resume.
+    fn schedule(&mut self, paused: bool, scope: impl FnOnce() -> Scope) {
+        if self.running.is_some() || (paused && self.state.ready) {
+            return;
+        }
+        let scope = scope();
+        let previous = self.state.clone();
+        let (tx, rx) = mpsc::channel();
+        self.running = Some(RunningScan { rx, stale: false });
+        std::thread::spawn(move || {
+            let (next, arrivals) = scope.scan(previous).unwrap_or_default();
+            let _ = tx.send((scope, next, arrivals));
+        });
+    }
+
+    fn receive(&mut self, paused: bool, scope: impl FnOnce() -> Scope) -> Arrivals {
+        let Some(task) = &mut self.running else {
+            return vec![];
+        };
+        // A paused drawer may finish the initial baseline but must neither
+        // consume a retry nor dispatch a batch observed before the pause.
+        task.stale |= paused && self.state.ready;
+        let reply = task.rx.try_recv();
+        if matches!(reply, Err(mpsc::TryRecvError::Empty)) {
+            return vec![];
+        }
+        let stale = task.stale;
+        self.running = None;
+        if stale {
+            return vec![];
+        }
+        let Ok((original, next, arrivals)) = reply else {
+            self.reset();
+            return vec![];
+        };
+        if original != scope() {
+            return vec![];
+        }
+        self.state = next;
+        arrivals
+    }
+
     fn settle(&mut self, path: &Path) {
-        self.known.insert(path_key(path), None);
+        self.invalidate();
+        Arc::make_mut(&mut self.state.known).insert(path_key(path), None);
     }
 
     pub(super) fn completed(&mut self, path: &Path, result: &Outcome) {
@@ -25,7 +185,7 @@ impl Watch {
             Outcome::Moved(dest) => {
                 // The worker verified removal. A same-name arrival before the
                 // next poll is a new candidate even if we never saw a gap.
-                self.known.remove(&path_key(path));
+                Arc::make_mut(&mut self.state.known).remove(&path_key(path));
                 self.settle(dest);
             }
             Outcome::Restored(dest) => self.settle(dest),
@@ -33,31 +193,14 @@ impl Watch {
             _ => {}
         }
     }
+}
 
-    // Enabling the watcher establishes the baseline immediately, even with
-    // Settings open. Existing files are never candidates. A busy UI delays
-    // all further observations until collection is allowed again.
-    fn sample(&mut self, base: &Path, paused: bool) -> Vec<(PathBuf, FileIdentity)> {
-        if paused && self.ready {
-            return Vec::new();
-        }
-        let paths = fs::read_dir(base)
-            .and_then(|entries| entries.map(|entry| entry.map(|e| e.path())).collect());
-        match paths {
-            Ok(snapshot) => self.poll(snapshot, FileIdentity::read),
-            Err(_) => {
-                // Never treat existing files on a reconnected drive as new.
-                *self = Self::default();
-                Vec::new()
-            }
-        }
-    }
-
+impl Observations {
     fn poll(
         &mut self,
         paths: Vec<PathBuf>,
         identify: impl Fn(&Path) -> Option<FileIdentity>,
-    ) -> Vec<(PathBuf, FileIdentity)> {
+    ) -> Arrivals {
         let mut fresh = Vec::new();
         let mut next = HashMap::with_capacity(paths.len());
         for path in paths {
@@ -81,7 +224,7 @@ impl Watch {
             };
             next.insert(name, Some((identity, polls)));
         }
-        self.known = next;
+        self.known = Arc::new(next);
         self.ready = true;
         fresh
     }
@@ -206,43 +349,7 @@ fn apply_import(
 
 impl App {
     pub(super) fn desktop_path(&self) -> Option<PathBuf> {
-        if self.sandbox {
-            Some(self.dir.join("Desktop"))
-        } else {
-            dirs::desktop_dir()
-        }
-    }
-
-    fn desktop_selection(&self, desktop: &Path) -> Vec<PathBuf> {
-        // The manual and automatic flows share exclusions, but automatic
-        // collection must never inherit shared-desktop consent.
-        let shared = if self.sandbox {
-            Some(self.dir.join("PublicDesktop"))
-        } else {
-            library::public_desktop()
-        };
-        let Some(shared) = shared else {
-            return Vec::new();
-        };
-        let (Ok(personal), Ok(public)) = (fs::canonicalize(desktop), fs::canonicalize(shared))
-        else {
-            return Vec::new();
-        };
-        if library::same_or_child(&personal, &public) {
-            return Vec::new();
-        }
-        library::scan_desktop(
-            desktop,
-            self.prefs.skip,
-            &self.library,
-            &self.dir,
-            std::env::current_exe().ok().as_deref(),
-        )
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.reason.is_none() && !r.is_dir)
-        .map(|r| r.path)
-        .collect()
+        desktop_path(&self.dir, self.sandbox)
     }
 
     pub(super) fn watch_restored(&mut self, p: &Path) {
@@ -251,33 +358,54 @@ impl App {
         }
     }
 
-    pub(super) fn watch_tick(&mut self) {
-        if !self.prefs.watch
-            || self.prefs_save.failed()
-            || self.shot.is_some()
-            || self.library.load_error().is_some()
-        {
-            self.watch = Watch::default();
-            return;
-        }
-        let Some(base) = self.desktop_path() else {
-            self.watch = Watch::default();
-            return;
-        };
-        let paused = self.organize.is_some()
+    fn watch_enabled(&self) -> bool {
+        self.prefs.watch
+            && !self.prefs_save.failed()
+            && self.shot.is_none()
+            && self.library.load_error().is_none()
+    }
+
+    fn watch_paused(&self) -> bool {
+        self.organize.is_some()
             || self.transfer.is_some()
             || self.new_folder.is_some()
             || self.recycling.is_some()
             || self.editor.is_some()
             || self.tag_scan.is_some()
             || self.settings
-            || self.files.active();
-        let mut ready = self.watch.sample(&base, paused);
-        if ready.is_empty() {
+            || self.files.active()
+    }
+
+    pub(super) fn watch_tick(&mut self) {
+        if !self.watch_enabled() {
+            self.watch.reset();
             return;
         }
-        let allowed: HashSet<_> = self.desktop_selection(&base).into_iter().collect();
-        ready.retain(|(path, _)| allowed.contains(path));
+        self.watch.schedule(self.watch_paused(), || {
+            Scope::new(&self.dir, self.sandbox, self.prefs.skip, &self.library)
+        });
+    }
+
+    pub(super) fn poll_watch(&mut self) {
+        if self.watch.running.is_none() {
+            return;
+        }
+        let enabled = self.watch_enabled();
+        if !enabled {
+            self.watch.reset();
+        }
+        let waiting = enabled && !self.watch.state.ready;
+        let restart = waiting && self.watch.running.as_ref().is_some_and(|job| job.stale);
+        let ready = self.watch.receive(self.watch_paused(), || {
+            Scope::new(&self.dir, self.sandbox, self.prefs.skip, &self.library)
+        });
+        if restart && self.watch.running.is_none() {
+            // A reset invalidated the previous scan. Rebaseline immediately
+            // after it retires, but never spin on a real directory failure.
+            self.watch_tick();
+        } else if waiting && self.watch.state.ready && self.settings {
+            self.notify("自动收纳已就绪，将检查之后新增的文件");
+        }
         if !ready.is_empty() {
             let (paths, expected) = ready.into_iter().unzip();
             self.start_transfer(
@@ -327,7 +455,7 @@ impl App {
         match result {
             Ok(backup) => {
                 self.search.invalidate();
-                self.watch = Watch::default();
+                self.watch.reset();
                 self.close_panel();
                 set_lang(self.prefs.lang);
                 self.refresh();
@@ -346,23 +474,36 @@ mod tests {
     use super::*;
 
     impl Watch {
+        fn await_scan(&mut self, paused: bool, scope: impl Fn() -> Scope) -> Arrivals {
+            let start = Instant::now();
+            loop {
+                let arrivals = self.receive(paused, &scope);
+                if self.running.is_none() {
+                    return arrivals;
+                }
+                assert!(start.elapsed() < Duration::from_secs(15));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         fn observe(&mut self, current: Vec<(PathBuf, u64, u64)>) -> Vec<PathBuf> {
             let paths = current.iter().map(|(p, _, _)| p.clone()).collect();
-            self.poll(paths, |path| {
-                let (_, len, changed) = current.iter().find(|(p, _, _)| p == path)?;
-                Some(FileIdentity {
-                    id: (1, [1; 16]),
-                    stamp: organize::Stamp {
-                        created: None,
-                        modified: Some(std::time::UNIX_EPOCH + Duration::from_secs(*changed)),
-                        len: *len,
-                        directory: false,
-                    },
+            self.state
+                .poll(paths, |path| {
+                    let (_, len, changed) = current.iter().find(|(p, _, _)| p == path)?;
+                    Some(FileIdentity {
+                        id: (1, [1; 16]),
+                        stamp: organize::Stamp {
+                            created: None,
+                            modified: Some(std::time::UNIX_EPOCH + Duration::from_secs(*changed)),
+                            len: *len,
+                            directory: false,
+                        },
+                    })
                 })
-            })
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect()
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect()
         }
     }
 
@@ -381,28 +522,171 @@ mod tests {
 
     #[test]
     fn enabling_in_settings_captures_existing_files_but_waits_to_collect() {
-        library::tests::fixture(|desktop| {
+        library::tests::fixture(|dir| {
+            let desktop = dir.join("Desktop");
+            fs::create_dir(&desktop).unwrap();
+            fs::create_dir(dir.join("PublicDesktop")).unwrap();
+            let lib = Library::load(dir, &dir.join("vault"));
+            let scope = || Scope::new(dir, true, false, &lib);
+            let sample = |watch: &mut Watch, paused| {
+                watch.schedule(paused, scope);
+                watch.await_scan(paused, scope)
+            };
             let old = desktop.join("old.txt");
             let new = desktop.join("new.txt");
             fs::write(&old, b"old").unwrap();
             let mut watch = Watch::default();
-            assert!(watch.sample(desktop, true).is_empty());
+            assert!(sample(&mut watch, true).is_empty());
+            assert!(watch.state.ready);
             fs::write(&new, b"new").unwrap();
             for _ in 0..5 {
-                assert!(watch.sample(desktop, true).is_empty());
+                assert!(sample(&mut watch, true).is_empty());
             }
             for _ in 0..2 {
-                assert!(watch.sample(desktop, false).is_empty());
+                assert!(sample(&mut watch, false).is_empty());
             }
             let id = FileIdentity::read(&new).unwrap();
-            assert_eq!(watch.sample(desktop, false), [(new.clone(), id)]);
+            assert_eq!(sample(&mut watch, false), [(new.clone(), id)]);
             assert!(old.exists() && new.exists());
-            assert!(watch.sample(&desktop.join("missing"), false).is_empty());
-            assert!(!watch.ready);
+            let offline = dir.join("offline");
+            fs::rename(&desktop, &offline).unwrap();
+            assert!(sample(&mut watch, false).is_empty());
+            assert!(!watch.state.ready);
+            fs::rename(&offline, &desktop).unwrap();
             for _ in 0..5 {
-                assert!(watch.sample(desktop, false).is_empty());
+                assert!(sample(&mut watch, false).is_empty());
             }
         });
+    }
+
+    #[test]
+    fn delayed_scan_never_reverts_a_pause_reset_completion_or_rule_change() {
+        library::tests::fixture(|dir| {
+            let path = dir.join("incoming.txt");
+            fs::write(&path, b"sample").unwrap();
+            let version = FileIdentity::read(&path).unwrap();
+            let lib = Library::load(dir, &dir.join("vault"));
+            let scope = || Scope::new(dir, true, false, &lib);
+            for action in 0..5 {
+                let mut watch = Watch::default();
+                watch.state.ready = true;
+                let (tx, rx) = mpsc::channel();
+                watch.running = Some(RunningScan { rx, stale: false });
+                match action {
+                    0 => watch.reset(),
+                    1 => watch.completed(&path, &Outcome::Copied(dir.join("copy"))),
+                    2 => assert!(watch.receive(true, scope).is_empty()),
+                    3 => watch.settle(&path),
+                    _ => {}
+                }
+                watch.schedule(false, || panic!("scan was still in flight"));
+                let arrivals = vec![(path.clone(), version.clone())];
+                tx.send((scope(), Observations::default(), arrivals))
+                    .unwrap();
+                let reply = watch.receive(false, || Scope::new(dir, true, action == 4, &lib));
+                assert!(reply.is_empty());
+                assert!(watch.running.is_none());
+                assert_eq!(watch.state.ready, action != 0);
+                assert_eq!(
+                    watch.state.known.contains_key(&path_key(&path)),
+                    matches!(action, 1 | 3)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn background_scan_respects_exclusions_and_rebaselines_after_redirection() {
+        library::tests::fixture(|dir| {
+            let desktop = dir.join("Desktop");
+            let public = dir.join("PublicDesktop");
+            fs::create_dir(&desktop).unwrap();
+            fs::create_dir(&public).unwrap();
+            let lib = Library::load(dir, &dir.join("vault"));
+            let scope = Scope::new(dir, true, true, &lib);
+            let (mut state, _) = scope.scan(Observations::default()).unwrap();
+            for file in ["ok.txt", "blocked.lnk", ".hidden", "temp.part"] {
+                fs::write(desktop.join(file), b"test").unwrap();
+            }
+            fs::write(public.join("shared.txt"), b"shared").unwrap();
+            for poll in 0..3 {
+                let (next, arrivals) = scope.scan(state).unwrap();
+                assert_eq!(arrivals.len(), usize::from(poll == 2));
+                if poll == 2 {
+                    assert_eq!(arrivals[0].0, desktop.join("ok.txt"));
+                }
+                state = next;
+            }
+            fs::rename(&desktop, dir.join("old")).unwrap();
+            fs::create_dir(&desktop).unwrap();
+            fs::write(desktop.join("existing.txt"), b"existing").unwrap();
+            for _ in 0..5 {
+                let (next, arrivals) = scope.scan(state).unwrap();
+                assert!(arrivals.is_empty());
+                state = next;
+            }
+            fs::rename(public, dir.join("unknown")).unwrap();
+            assert!(scope.scan(state).is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "desktop scan versus UI dispatch and result handling, in temporary fixtures"]
+    fn bench_watch() {
+        for count in [30, 300] {
+            library::tests::fixture(|dir| {
+                let desktop = dir.join("Desktop");
+                fs::create_dir(&desktop).unwrap();
+                fs::create_dir(dir.join("PublicDesktop")).unwrap();
+                let lib = Library::load(dir, &dir.join("vault"));
+                let scope = || Scope::new(dir, true, false, &lib);
+                let write = |n| fs::write(desktop.join(format!("f{n}.txt")), b"test").unwrap();
+                (count..300).for_each(write);
+                let (mut state, _) = scope().scan(Observations::default()).unwrap();
+                (0..count).for_each(write);
+                for _ in 0..2 {
+                    (state, _) = scope().scan(state).unwrap();
+                }
+                let mut ui = Vec::new();
+                let mut sync = Vec::new();
+                for _ in 0..7 {
+                    let start = Instant::now();
+                    let (_, rows) = scope().scan(state.clone()).unwrap();
+                    sync.push(start.elapsed());
+                    assert_eq!(rows.len(), count);
+                    let mut watch = Watch {
+                        state: state.clone(),
+                        ..Default::default()
+                    };
+                    // The UI normally drops the last copy of the old map on receipt.
+                    watch.state.known = Arc::new((*state.known).clone());
+                    let start = Instant::now();
+                    watch.schedule(false, scope);
+                    let mut busy = start.elapsed();
+                    loop {
+                        let tick = Instant::now();
+                        let rows = watch.receive(false, scope);
+                        if watch.running.is_none() {
+                            let (paths, ids): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+                            busy += tick.elapsed();
+                            assert_eq!((paths.len(), ids.len()), (count, count));
+                            break;
+                        }
+                        busy += tick.elapsed();
+                        assert!(start.elapsed() < Duration::from_secs(15));
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    ui.push(busy);
+                }
+                ui.sort();
+                sync.sort();
+                println!(
+                    "watch count={count} sync_ns={} ui_ns={}",
+                    sync[3].as_nanos(),
+                    ui[3].as_nanos()
+                );
+            });
+        }
     }
 
     #[test]
@@ -417,7 +701,7 @@ mod tests {
             assert_ne!(first.id, second.id);
             // The replacement may have inherited all the original timestamps.
             second.stamp = first.stamp.clone();
-            let mut watch = Watch::default();
+            let mut watch = Observations::default();
             watch.poll(vec![], FileIdentity::read);
             let mut poll =
                 |version: &FileIdentity| watch.poll(vec![path.clone()], |_| Some(version.clone()));

@@ -360,7 +360,7 @@ struct App {
     library: Library,
     tag_counts: Option<HashMap<String, usize>>,
     metadata: runtime::MetadataRefresh,
-    directory: Option<(PathBuf, DirectoryReader)>,
+    directory: runtime::DirectoryReads,
     listed: Option<PathBuf>,
     search: search::Search,
     calendar: calendar::Calendar,
@@ -388,7 +388,7 @@ struct App {
     drag_finished: bool,
     settings: bool,
     editor: Option<Editor>,
-    tag_scan: Option<library::TagScan>,
+    tag_scan: Option<dialogs::TagReview>,
     organize: Option<organize::Sheet>,
     transfer: Option<organize::Transfer>,
     info: Option<(String, Instant)>,
@@ -574,7 +574,7 @@ fn main() -> eframe::Result {
                 library,
                 tag_counts: None,
                 metadata: runtime::MetadataRefresh::default(),
-                directory: None,
+                directory: runtime::DirectoryReads::default(),
                 listed: None,
                 search: search::Search::new(&dir),
                 calendar,
@@ -767,7 +767,7 @@ impl App {
         self.view = View::None;
         self.query.clear();
         self.path.clear();
-        self.directory = None;
+        self.directory.cancel();
         self.listed = None;
         self.files.hide();
         self.recycling = None;
@@ -832,17 +832,10 @@ impl App {
                 self.files.directory = files::DirectoryState::Loading;
                 self.listed = Some(path.clone());
             }
-            if self.directory.as_ref().is_some_and(|(p, _)| p == &path) {
-                return;
-            }
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.directory = Some((path.clone(), rx));
-            std::thread::spawn(move || {
-                let _ = tx.send(library::list_dir(&path));
-            });
+            self.directory.request(path);
             return;
         }
-        self.directory = None;
+        self.directory.cancel();
         self.listed = None;
         self.files.directory = files::DirectoryState::Ready;
         let lib = &self.library;

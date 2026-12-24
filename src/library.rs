@@ -165,15 +165,27 @@ pub struct DirectoryListing {
     pub skipped: usize,
 }
 
-pub fn list_dir(path: &Path) -> io::Result<DirectoryListing> {
+pub fn list_dir(path: &Path, cancelled: impl Fn() -> bool) -> io::Result<DirectoryListing> {
+    if cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let entries = path.read_dir()?.map(|entry| entry.map(|e| e.path()));
-    Ok(read_entries(entries))
+    read_entries(entries, cancelled)
 }
 
-fn read_entries(entries: impl IntoIterator<Item = io::Result<PathBuf>>) -> DirectoryListing {
+fn read_entries(
+    entries: impl IntoIterator<Item = io::Result<PathBuf>>,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<DirectoryListing> {
     let mut items = Vec::new();
     let mut skipped = 0;
-    for entry in entries {
+    let mut entries = entries.into_iter();
+    while !cancelled() {
+        let Some(entry) = entries.next() else { break };
+        // Reading a directory entry can itself have blocked on the drive.
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let Ok(path) = entry else {
             skipped += 1;
             continue;
@@ -195,6 +207,9 @@ fn read_entries(entries: impl IntoIterator<Item = io::Result<PathBuf>>) -> Direc
         item.update(&meta);
         items.push(item);
     }
+    if cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     items.sort_by_cached_key(|i| {
         (
             !i.is_dir,
@@ -205,7 +220,7 @@ fn read_entries(entries: impl IntoIterator<Item = io::Result<PathBuf>>) -> Direc
                 .to_lowercase(),
         )
     });
-    DirectoryListing { items, skipped }
+    Ok(DirectoryListing { items, skipped })
 }
 
 #[derive(Clone, Debug)]
@@ -335,48 +350,79 @@ pub fn scan_desktop(
     data: &Path,
     exe: Option<&Path>,
 ) -> Result<Vec<DesktopEntry>, String> {
-    let mut protected = vec![
-        (lib.root.as_path(), true, "收纳目录、其内容或上级目录"),
-        (data, false, "应用数据目录或其上级目录"),
-    ];
-    protected.extend(
-        lib.vaults
-            .keys()
-            .map(|root| (root.as_path(), true, "其他收纳目录、其内容或上级目录")),
-    );
-    if let Some(exe) = exe {
-        protected.push((exe, false, "正在运行的程序或其上级目录"));
+    DesktopRules::new(lib).scan(dir, skip, data, exe)
+}
+
+// Background desktop checks only need the protected roots, never the full index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DesktopRules {
+    root: PathBuf,
+    vaults: Vec<PathBuf>,
+    mappings: Vec<PathBuf>,
+}
+
+impl DesktopRules {
+    pub(crate) fn new(lib: &Library) -> Self {
+        let mut vaults: Vec<_> = lib.vaults.keys().cloned().collect();
+        vaults.sort_unstable();
+        Self {
+            root: lib.root.clone(),
+            vaults,
+            mappings: lib.mappings.clone(),
+        }
     }
-    let resolved = resolved_guard(dir);
-    let guards: Vec<_> = protected
-        .into_iter()
-        .filter(|(p, _, _)| !p.as_os_str().is_empty())
-        .map(|(p, contents, label)| (p, resolved_guard(p), contents, label))
-        .collect();
-    let mut entries = scan_entries(dir, skip, |path| {
-        let actual = resolved.join(path.file_name()?);
-        guards.iter().find_map(|(target, real, contents, label)| {
-            (protected_entry(path, target, *contents) || protected_entry(&actual, real, *contents))
+    pub(crate) fn scan(
+        &self,
+        dir: &Path,
+        skip: bool,
+        data: &Path,
+        exe: Option<&Path>,
+    ) -> Result<Vec<DesktopEntry>, String> {
+        let mut protected = vec![
+            (self.root.as_path(), true, "收纳目录、其内容或上级目录"),
+            (data, false, "应用数据目录或其上级目录"),
+        ];
+        protected.extend(
+            self.vaults
+                .iter()
+                .map(|root| (root.as_path(), true, "其他收纳目录、其内容或上级目录")),
+        );
+        if let Some(exe) = exe {
+            protected.push((exe, false, "正在运行的程序或其上级目录"));
+        }
+        let resolved = resolved_guard(dir);
+        let guards: Vec<_> = protected
+            .into_iter()
+            .filter(|(p, _, _)| !p.as_os_str().is_empty())
+            .map(|(p, contents, label)| (p, resolved_guard(p), contents, label))
+            .collect();
+        let mut entries = scan_entries(dir, skip, |path| {
+            let actual = resolved.join(path.file_name()?);
+            guards.iter().find_map(|(target, real, contents, label)| {
+                (protected_entry(path, target, *contents)
+                    || protected_entry(&actual, real, *contents))
                 .then_some(*label)
-        })
-    })?;
-    // Resolve each mapping once. A mapping never overrides a stronger exclusion.
-    for mapping in &lib.mappings {
-        let real = resolved_guard(mapping);
-        for entry in &mut entries {
-            if entry.is_dir && entry.reason.is_none() {
-                let Some(name) = entry.path.file_name() else {
-                    continue;
-                };
-                if same_or_child(mapping, &entry.path) || same_or_child(&real, &resolved.join(name))
-                {
-                    entry.copy_only = true;
-                    entry.set_copy_mode(false);
+            })
+        })?;
+        // Resolve each mapping once. A mapping never overrides a stronger exclusion.
+        for mapping in &self.mappings {
+            let real = resolved_guard(mapping);
+            for entry in &mut entries {
+                if entry.is_dir && entry.reason.is_none() {
+                    let Some(name) = entry.path.file_name() else {
+                        continue;
+                    };
+                    if same_or_child(mapping, &entry.path)
+                        || same_or_child(&real, &resolved.join(name))
+                    {
+                        entry.copy_only = true;
+                        entry.set_copy_mode(false);
+                    }
                 }
             }
         }
+        Ok(entries)
     }
-    Ok(entries)
 }
 
 fn scan_entries(
@@ -2723,23 +2769,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cancelled_listing_stops_without_returning_partial_entries() {
+        use std::cell::Cell;
+        let read = Cell::new(0);
+        let entries = (0..100).map(|_| {
+            read.set(read.get() + 1);
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        let result = read_entries(entries, || read.get() >= 3);
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+        assert_eq!(read.get(), 3);
+        fixture(|base| {
+            let path = base.join("not-created");
+            assert!(matches!(
+                list_dir(&path, || true),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted
+            ));
+        });
+    }
+
+    #[test]
     fn directory_listing_distinguishes_missing_empty_and_partial_results() {
         fixture(|base| {
             let path = base.join("mapped");
-            assert!(matches!(list_dir(&path), Err(e) if e.kind() == io::ErrorKind::NotFound));
+            assert!(
+                matches!(list_dir(&path, || false), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            );
             fs::create_dir(&path).unwrap();
             let hidden = path.join("desktop.ini");
             fs::write(&hidden, "ignore").unwrap();
-            let empty = list_dir(&path).unwrap();
+            let empty = list_dir(&path, || false).unwrap();
             assert!(empty.items.is_empty() && empty.skipped == 0);
             let readable = path.join("readable.txt");
             fs::write(&readable, b"ok").unwrap();
-            let partial = read_entries([
-                Ok(hidden),
-                Err(io::ErrorKind::PermissionDenied.into()),
-                Ok(readable.clone()),
-                Ok(path.join("gone")),
-            ]);
+            let partial = read_entries(
+                [
+                    Ok(hidden),
+                    Err(io::ErrorKind::PermissionDenied.into()),
+                    Ok(readable.clone()),
+                    Ok(path.join("gone")),
+                ],
+                || false,
+            )
+            .unwrap();
             assert_eq!(partial.skipped, 2);
             assert_eq!(partial.items.len(), 1);
             assert_eq!(partial.items[0].path, readable);
@@ -2769,7 +2841,10 @@ pub(crate) mod tests {
             lib.forget(&copied).unwrap();
             assert!(copied.is_file() && child.is_file());
             let linked = Library::load(&settings, &vault);
-            assert_eq!(list_dir(&linked.mappings[0]).unwrap().items[0].path, child);
+            assert_eq!(
+                list_dir(&linked.mappings[0], || false).unwrap().items[0].path,
+                child
+            );
             assert!(lib.collect(&vault, None, false, false).is_err());
             assert!(lib.collect(base, None, false, false).is_err());
             assert!(lib

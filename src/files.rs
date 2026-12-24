@@ -531,6 +531,15 @@ fn thumbnail(p: &Painter, r: Rect, item: &Item, data: Option<&Content>, large: b
         }
         return;
     }
+    if matches!(data, Some(Content::Retrying | Content::Unavailable)) {
+        let msg = if matches!(data, Some(Content::Retrying)) {
+            "稍后重试"
+        } else {
+            "无法读取"
+        };
+        center(p, mid, msg, if tiny { 8.5 } else { 12. }, gray(173), false);
+        return;
+    }
     if matches!(data, Some(Content::BlankWeb)) {
         center(
             p,
@@ -554,11 +563,27 @@ fn thumbnail(p: &Painter, r: Rect, item: &Item, data: Option<&Content>, large: b
             gray(195),
         );
         if !tiny {
-            if let Some(Content::Text(s)) = data {
+            if let Some(Content::Directory {
+                text,
+                partial,
+                truncated,
+            }) = data
+            {
+                let summary = if *partial {
+                    "部分项目无法读取".to_owned()
+                } else if text.is_empty() {
+                    "空文件夹".to_owned()
+                } else {
+                    let mut names = text.lines().take(2).collect::<Vec<_>>().join(" · ");
+                    if *truncated || text.lines().nth(2).is_some() {
+                        names.push_str(" …");
+                    }
+                    names
+                };
                 clipped(
                     p,
                     rect(r.left() + 12., mid.y + 12., r.width() - 24., 18.),
-                    &s.lines().take(2).collect::<Vec<_>>().join(" · "),
+                    &summary,
                     10.,
                     gray(143),
                     false,
@@ -2657,7 +2682,47 @@ impl Files {
                         return;
                     }
                 }
-                match self.cache.get(file, Some(look.page)) {
+                let paused = self.cache.web_paused(file);
+                let content = self.cache.get(file, Some(look.page));
+                let notice = match content {
+                    Some(Content::Directory {
+                        truncated: true,
+                        partial: true,
+                        ..
+                    }) => Some(("仅检查前 500 项，部分项目无法读取", true)),
+                    Some(Content::Directory { partial: true, .. }) => {
+                        Some(("部分项目无法读取，稍后自动重试", true))
+                    }
+                    Some(Content::Directory {
+                        truncated: true, ..
+                    }) => Some(("已显示前 500 项，打开文件夹可查看全部", false)),
+                    Some(Content::Retrying | Content::Unavailable) => None,
+                    _ if paused => Some(("网页截图已暂停，文件变化后将重新生成", true)),
+                    _ => None,
+                };
+                let mut retry = false;
+                let mut inner = inner;
+                if let Some((msg, allow_retry)) = notice {
+                    let y = inner.top();
+                    let width = inner.width() - if allow_retry { 72. } else { 0. };
+                    clipped(
+                        p,
+                        rect(inner.left() + 4., y, width, 26.),
+                        msg,
+                        12.,
+                        gray(189),
+                        false,
+                    );
+                    retry = allow_retry
+                        && button(
+                            ui,
+                            rect(inner.right() - 60., y, 60., 26.),
+                            &tr("重试"),
+                            false,
+                        );
+                    inner.min.y += 32.;
+                }
+                match content {
                     Some(Content::Picture(tex, n)) => {
                         look.page = crate::preview::preview_page(look.page, *n);
                         if *n > 1 {
@@ -2695,8 +2760,9 @@ impl Files {
                             photo(p, inner, tex, false)
                         }
                     }
-                    Some(Content::Text(contents)) => {
-                        let paper = matches!(ext(&file.path).as_str(), "docx" | "pptx");
+                    Some(Content::Text(contents) | Content::Directory { text: contents, .. }) => {
+                        let paper =
+                            !file.is_dir && matches!(ext(&file.path).as_str(), "docx" | "pptx");
                         let bounds = if paper {
                             Rect::from_center_size(
                                 inner.center(),
@@ -2717,7 +2783,11 @@ impl Files {
                             .auto_shrink([false, false])
                             .show(&mut child, |ui| {
                                 let msg = if contents.is_empty() {
-                                    tr("空文件")
+                                    tr(if file.is_dir {
+                                        "空文件夹"
+                                    } else {
+                                        "空文件"
+                                    })
                                 } else {
                                     contents.clone()
                                 };
@@ -2799,6 +2869,21 @@ impl Files {
                             self.action = Some(Action::Browser(file.path.clone()));
                         }
                     }
+                    Some(Content::Retrying | Content::Unavailable) => {
+                        let mid = inner.center();
+                        let msg = if matches!(content, Some(Content::Retrying)) {
+                            "文件暂时无法读取，稍后自动重试"
+                        } else {
+                            "无法读取，请检查路径和访问权限"
+                        };
+                        center(p, mid - vec2(0., 18.), msg, 13., gray(196), false);
+                        retry = button(
+                            ui,
+                            rect(mid.x - 37., mid.y + 8., 74., 28.),
+                            &tr("重试"),
+                            false,
+                        );
+                    }
                     Some(Content::Other) => {
                         center(
                             p,
@@ -2824,6 +2909,10 @@ impl Files {
                             center(p, inner.center(), tr("正在加载…"), 13., gray(162), false);
                         }
                     }
+                }
+                if retry {
+                    self.cache.retry_now(file, look.page);
+                    ui.ctx().request_repaint();
                 }
             });
         if !close && !modal.backdrop_response.clicked() {
