@@ -335,7 +335,7 @@ impl App {
             if n == 36 {
                 // Reload the persisted sample library before editing colors.
                 // Earlier stages use temporary in-memory data to render previews.
-                let mut library = Library::load(&self.dir, &self.library.root);
+                let mut library = Library::load_in(&self.dir, &self.library.root, self.sandbox);
                 let parent = library.root.join("颜色测试");
                 fs::create_dir(&parent).unwrap();
                 library.mappings = vec![parent.clone()];
@@ -512,13 +512,11 @@ impl App {
     }
     fn apply_prefs(&mut self, prev: Prefs, ctx: &Context) {
         self.prefs.validate();
-        if self.shot.is_some() || (self.prefs == prev && self.prefs_save != PrefsSave::Resizing) {
+        if self.shot.is_some() || (self.prefs == prev && self.prefs_save == PrefsSave::Saved) {
             return;
         }
-        if prev.watch != self.prefs.watch || prev.skip != self.prefs.skip {
-            self.watch = Watch::default();
-            self.watch_tick();
-        }
+        let reset_watch = prev.watch != self.prefs.watch || prev.skip != self.prefs.skip;
+        let retrying = self.prefs_save.failed();
         if prev.login != self.prefs.login && !self.sandbox {
             if let Err(e) = platform::autostart(self.prefs.login) {
                 self.prefs.login = prev.login;
@@ -540,7 +538,16 @@ impl App {
         // be drawn. Use the global button state rather than the hover area.
         let down = ctx.input(|i| i.pointer.primary_down());
         if let Err(e) = self.prefs_save.update(prev, &self.prefs, down, &self.dir) {
-            self.notify(e)
+            self.watch = Watch::default();
+            if !retrying {
+                self.notify(format!("设置未保存，自动收纳已暂停。{e}"));
+            }
+        } else if !self.prefs_save.failed() && (reset_watch || retrying) {
+            self.watch = Watch::default();
+            self.watch_tick();
+            if retrying {
+                self.notify("设置已保存");
+            }
         }
     }
     fn escape(&mut self, ctx: &Context) {
@@ -730,16 +737,18 @@ impl App {
             self.notify("请在文件夹加载成功后重新拖入");
             return;
         }
-        let dir = self.drop_folder.clone().or_else(|| {
-            if panel {
-                self.files
-                    .hovered_folder
-                    .clone()
-                    .or_else(|| self.folder().cloned())
-            } else {
-                None
+        let dir = if panel {
+            if self.amount <= 0.92 {
+                return;
             }
-        });
+            match &self.files.panel_drop {
+                files::PanelDrop::Blocked => return,
+                files::PanelDrop::Folder(path) => Some(path.clone()),
+                files::PanelDrop::Blank => self.folder().cloned(),
+            }
+        } else {
+            self.drop_folder.clone()
+        };
         if let Some(dir) = dir {
             self.file_action(files::Action::Move(drops, dir));
             return;
@@ -748,18 +757,29 @@ impl App {
             View::Tag(i) => self.library.tags.get(i).map(|tag| tag.name.clone()),
             _ => None,
         };
-        // Existing records may only be references to external files.
-        if !self.prefs.copy {
-            let msg = format!(
-                "将 {} 个项目移动至 {}。移动后可右键还原。继续吗？",
-                drops.len(),
-                self.library.root.display()
-            );
-            if !self.confirm("移动到收纳箱", msg) {
+        let drops = match organize::Operation::top_level(drops) {
+            Ok(paths) => paths,
+            Err(e) => {
+                self.notify(e);
                 return;
             }
+        };
+        if self.prefs.copy {
+            self.collect_paths(drops, target);
+            return;
         }
-        self.collect_paths(drops, target);
+        let msg = format!(
+            "将 {} 个项目移动至 {}。移动后可右键还原。继续吗？",
+            drops.len(),
+            self.library.root.display()
+        );
+        match organize::Operation::confirmed_drop(&drops, target, self.prefs.subfolders, || {
+            self.confirm("移动到收纳箱", msg)
+        }) {
+            Ok(Some(op)) => self.start_transfer(drops, op),
+            Ok(None) => {}
+            Err(e) => self.notify(e),
+        }
     }
     fn paint(&mut self, ctx: &Context, ui: &mut Ui, s: Rect, p: Pos2) {
         let dialog = self.tag_scan.is_some()
@@ -872,26 +892,33 @@ impl App {
             input |= over;
             inside |= over;
         }
-        if let Some((msg, time)) = &self.info {
-            if time.elapsed().as_secs_f32() < 3.6 {
-                let gal = ui.painter().layout(
-                    msg.to_owned(),
-                    font(12., false),
-                    gray(238),
-                    s.width().min(550.) - 40.,
-                );
-                let r = Rect::from_center_size(
-                    pos2(
-                        s.center().x,
-                        s.bottom() - if self.transfer.is_some() { 156. } else { 58. },
-                    ),
-                    gal.size() + vec2(32., 22.),
-                );
-                panel(ui.painter(), r, 13, gray(43), 52);
-                ui.painter().galley(r.min + vec2(16., 11.), gal, gray(238));
-            } else {
-                self.info = None
-            }
+        if self
+            .info
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed().as_secs_f32() >= 3.6)
+        {
+            self.info = None;
+        }
+        let message = self.info.as_ref().map(|(msg, _)| msg.as_str()).or_else(|| {
+            (self.show && !self.settings && self.prefs_save.failed())
+                .then_some("设置未保存，自动收纳已暂停。正在重试…")
+        });
+        if let Some(msg) = message {
+            let gal = ui.painter().layout(
+                msg.to_owned(),
+                font(12., false),
+                gray(238),
+                s.width().min(550.) - 40.,
+            );
+            let r = Rect::from_center_size(
+                pos2(
+                    s.center().x,
+                    s.bottom() - if self.transfer.is_some() { 156. } else { 58. },
+                ),
+                gal.size() + vec2(32., 22.),
+            );
+            panel(ui.painter(), r, 13, gray(43), 52);
+            ui.painter().galley(r.min + vec2(16., 11.), gal, gray(238));
         }
         let holding = ctx.input(|i| i.pointer.any_down()) || ctx.is_using_pointer();
         if self.shot.is_none() {
@@ -1252,6 +1279,17 @@ impl eframe::App for App {
         });
         self.files.finish_previews(ctx);
         self.apply_prefs(prev, ctx);
+        // Tray, Settings and WM_CLOSE all reach this same native close event.
+        if self.shot.is_none()
+            && ctx.input(|i| i.viewport().close_requested())
+            && self.transfer.is_none()
+            && self.organize.as_ref().is_none_or(|sheet| !sheet.busy())
+            && !self.prefs_save.allow_exit(&self.prefs, &self.dir, |msg| {
+                confirm_warning("Tuck In · 设置未保存", msg)
+            })
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
         if self.sandbox && self.tray.is_some() {
             platform::mark_open(self.hwnd, self.show && self.amount > 0.92);
         }

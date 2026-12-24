@@ -1,13 +1,14 @@
 //! File picker, desktop watcher and direct drops share the desktop batch worker.
 //! Only the worker writes the library until the UI consumes its final snapshot.
 use super::*;
+use std::collections::HashSet;
 
 pub(crate) enum Operation {
     Collect {
         tag: Option<String>,
         copy: bool,
         subfolders: bool,
-        // Watch jobs carry the exact versions that passed all three polls.
+        // Watch jobs and confirmation dialogs carry the versions seen before dispatch.
         expected: Option<Vec<FileIdentity>>,
     },
     Move(PathBuf),
@@ -15,6 +16,68 @@ pub(crate) enum Operation {
 }
 
 impl Operation {
+    // The same selection can arrive in either order from a grid, search or
+    // Explorer. Decide containment before touching any source. Preserve the
+    // original spelling for moves, index updates, and shell drag payloads.
+    fn root_mask(paths: &[PathBuf]) -> Result<Vec<bool>, String> {
+        if paths.len() < 2 {
+            return Ok(vec![true; paths.len()]);
+        }
+        let keys = paths
+            .iter()
+            .map(|path| {
+                fs::canonicalize(path)
+                    .map(|real| library::path_key(&real))
+                    .map_err(|e| format!("无法核对所选路径 {} · {e}", path.display()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut roots: HashSet<&Path> = keys.iter().map(PathBuf::as_path).collect();
+        // Keep the set of all ancestors intact until every item has been checked.
+        let mut selected: Vec<_> = keys
+            .iter()
+            .map(|path| {
+                !path
+                    .ancestors()
+                    .skip(1)
+                    .any(|ancestor| roots.contains(ancestor))
+            })
+            .collect();
+        for (take, key) in selected.iter_mut().zip(&keys) {
+            *take &= roots.remove(key.as_path());
+        }
+        Ok(selected)
+    }
+
+    pub(crate) fn top_level(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+        let mask = Self::root_mask(&paths)?;
+        Ok(paths
+            .into_iter()
+            .zip(mask)
+            .filter_map(|(p, keep)| keep.then_some(p))
+            .collect())
+    }
+
+    pub(crate) fn confirmed_drop(
+        paths: &[PathBuf],
+        tag: Option<String>,
+        subfolders: bool,
+        confirm: impl FnOnce() -> bool,
+    ) -> Result<Option<Self>, String> {
+        let expected = paths
+            .iter()
+            .map(|p| {
+                FileIdentity::read(p)
+                    .ok_or_else(|| format!("无法确认文件身份，已取消移动 · {}", p.display()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(confirm().then_some(Self::Collect {
+            tag,
+            copy: false,
+            subfolders,
+            expected: Some(expected),
+        }))
+    }
+
     fn label(&self) -> &'static str {
         match self {
             Self::Collect { copy: true, .. } => "复制收纳",
@@ -32,7 +95,7 @@ impl Operation {
         mut report: impl FnMut(usize, Outcome),
     ) {
         // Manual jobs snapshot the batch on this worker before moving its first
-        // item. Never replace a watcher snapshot with a later version.
+        // item. Never replace the watcher or dialog snapshot with a later version.
         let mut originals = Vec::with_capacity(paths.len());
         for (i, path) in paths.iter().enumerate() {
             if stop.load(Ordering::Acquire) {
@@ -57,9 +120,25 @@ impl Operation {
             }
             originals.push(original);
         }
+        let selected = if matches!(self, Self::Move(_)) && paths.len() > 1 {
+            match Self::root_mask(paths) {
+                Ok(mask) => Some(mask),
+                Err(e) => {
+                    report(0, Outcome::Failed(e));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         for (i, (path, original)) in paths.iter().zip(originals).enumerate() {
             if stop.load(Ordering::Acquire) {
                 break;
+            }
+            if selected.as_ref().is_some_and(|mask| !mask[i]) {
+                // Account for an alias or a child without moving it separately.
+                report(i, Outcome::Pending);
+                continue;
             }
             let Some(original) = original else {
                 report(i, Outcome::Failed("项目已变化或无法访问，已跳过".into()));
@@ -81,7 +160,12 @@ impl Operation {
                 Self::Move(dir) => lib.move_to_checked(path, dir, &original),
                 Self::Restore => lib.restore_checked(path, &original),
             };
-            report(i, result.unwrap_or_else(Outcome::Failed));
+            let outcome = result.unwrap_or_else(Outcome::Failed);
+            let suspended = matches!(outcome, Outcome::Review(_)) && lib.load_error().is_some();
+            report(i, outcome);
+            if suspended {
+                break;
+            }
         }
     }
 }
@@ -136,6 +220,9 @@ impl Transfer {
     fn summary(&self) -> String {
         let w = &self.worker;
         let mut status = self.stats.summary();
+        if self.stats.kept > 0 {
+            status.push_str(&format!(" · 合并重复或子项 {} 项", self.stats.kept));
+        }
         if w.done < w.total {
             if !status.is_empty() {
                 status.push_str(" · ");
@@ -258,7 +345,7 @@ impl App {
                                 });
                             }
                         }
-                        Outcome::Tagged(_) => {}
+                        Outcome::Tagged(_) | Outcome::Pending => {}
                         Outcome::Review(e) => job.reviews.push(e),
                         Outcome::Failed(e) => {
                             job.error
@@ -294,7 +381,7 @@ impl App {
                     return;
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.library = Library::load(&self.dir, &self.library.root);
+                    self.library = Library::load_in(&self.dir, &self.library.root, self.sandbox);
                     self.reload_files(true);
                     self.notify("传输中断，已重新读取索引，请核对原位置和目标目录");
                     return;
@@ -328,6 +415,107 @@ mod tests {
                 Update::Scanned(_) => panic!("unexpected scan"),
             }
         }
+    }
+
+    #[test]
+    fn folder_and_descendants_move_together_in_both_selection_orders() {
+        for parent_first in [true, false] {
+            fixture(|base| {
+                let lib = Library::load(&base.join("cfg"), &base.join("vault"));
+                let project = base.join("project");
+                let sub = project.join("sub");
+                let dest = base.join("mapped");
+                let sibling = base.join("project2");
+                fs::create_dir_all(&sub).unwrap();
+                fs::create_dir(&dest).unwrap();
+                fs::write(&sibling, b"other").unwrap();
+                let child = sub.join("child.txt");
+                fs::write(&child, b"inside").unwrap();
+                let mut paths = vec![project.clone(), child.clone(), sub, child, sibling.clone()];
+                if !parent_first {
+                    paths.reverse();
+                }
+                let roots = Operation::top_level(paths.clone()).unwrap();
+                assert_eq!(roots.len(), 2);
+                assert!(roots.contains(&project) && roots.contains(&sibling));
+                let job = Transfer::new(&lib, paths, Operation::Move(dest.clone()));
+                let (events, _) = finish(&job);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|(_, o)| matches!(o, Outcome::Moved(_)))
+                        .count(),
+                    2
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|(_, o)| matches!(o, Outcome::Pending))
+                        .count(),
+                    3
+                );
+                assert_eq!(
+                    fs::read(dest.join("project/sub/child.txt")).unwrap(),
+                    b"inside"
+                );
+                assert_eq!(fs::read(dest.join("project2")).unwrap(), b"other");
+                assert!(!project.exists() && !dest.join("child.txt").exists());
+            });
+        }
+    }
+
+    #[test]
+    fn external_drop_authorizes_only_the_file_seen_before_confirmation() {
+        fixture(|base| {
+            let lib = Library::load(&base.join("cfg"), &base.join("vault"));
+            let path = base.join("draft.pdf");
+            let previous = base.join("first.pdf");
+            let paths = vec![path.clone()];
+            assert!(Operation::confirmed_drop(&paths, None, false, || panic!(
+                "prompted for missing path"
+            ))
+            .is_err());
+            fs::write(&path, b"old").unwrap();
+            assert!(Operation::confirmed_drop(&paths, None, false, || false)
+                .unwrap()
+                .is_none());
+            let op = Operation::confirmed_drop(&paths, None, false, || {
+                fs::rename(&path, &previous).unwrap();
+                fs::write(&path, b"new").unwrap();
+                true
+            })
+            .unwrap()
+            .unwrap();
+            let (events, saved) = finish(&Transfer::new(&lib, paths, op));
+            assert!(matches!(&events[..], [(0, Outcome::Failed(_))]));
+            assert_eq!(fs::read(previous).unwrap(), b"old");
+            assert_eq!(fs::read(path).unwrap(), b"new");
+            assert!(saved.items.is_empty() && !saved.files_may_have_changed);
+        });
+    }
+
+    #[test]
+    fn a_review_required_by_a_partial_copy_stops_the_batch() {
+        use std::os::windows::fs::OpenOptionsExt;
+        fixture(|base| {
+            let lib = Library::load(&base.join("cfg"), &base.join("vault"));
+            let dir = base.join("draft");
+            fs::create_dir(&dir).unwrap();
+            let source = dir.join("locked");
+            let next = base.join("second.txt");
+            fs::write(&source, b"locked").unwrap();
+            fs::write(&next, b"next").unwrap();
+            let _locked = fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&source)
+                .unwrap();
+            let (events, after) =
+                finish(&Transfer::new(&lib, vec![dir, next.clone()], collect(true)));
+            assert!(matches!(&events[..], [(0, Outcome::Review(_))]));
+            assert!(after.load_error().is_some());
+            assert!(next.is_file() && !lib.root.join("second.txt").exists());
+        });
     }
 
     #[test]

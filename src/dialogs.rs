@@ -30,6 +30,76 @@ fn forget_message(library: &Library, path: &Path) -> String {
     format!("{} 将保留在磁盘上。{detail}", leaf(path))
 }
 
+// Only new desktop objects can be the result of a shell drop. A name alone
+// is never sufficient: Explorer may rename it or the user may drop elsewhere.
+struct DesktopBefore {
+    dir: PathBuf,
+    files: HashMap<PathBuf, Option<FileIdentity>>,
+}
+
+impl DesktopBefore {
+    fn capture(dir: PathBuf) -> Option<Self> {
+        let mut files = HashMap::new();
+        for entry in fs::read_dir(&dir).ok()? {
+            let path = entry.ok()?.path();
+            files.insert(library::path_key(&path), FileIdentity::read(&path));
+        }
+        Some(Self { dir, files })
+    }
+
+    fn arrivals(&self, draft: &RecycleDraft) -> std::io::Result<Vec<(PathBuf, bool)>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            let Some(now) = FileIdentity::read(&path) else {
+                continue;
+            };
+            let key = library::path_key(&path);
+            if now.stamp.directory
+                || self
+                    .files
+                    .get(&key)
+                    .is_some_and(|old| old.as_ref().is_none_or(|f| f.id == now.id))
+            {
+                continue;
+            }
+            if draft.original.iter().any(|old| old.id == now.id) {
+                found.push((path, true));
+            } else if draft.paths.iter().zip(&draft.original).any(|(p, old)| {
+                !old.stamp.directory
+                    && old.stamp.len == now.stamp.len
+                    && old.stamp.modified.is_some()
+                    && old.stamp.modified == now.stamp.modified
+                    && copied_name(p, &path)
+            }) {
+                // A copy or a move between volumes gets a new ID. Do not
+                // automatically move this plausible copy while awaiting review.
+                found.push((path, false));
+            }
+        }
+        Ok(found)
+    }
+}
+
+fn copied_name(source: &Path, dest: &Path) -> bool {
+    let from = library::path_key(source);
+    let to = library::path_key(dest);
+    if from.file_name() == to.file_name() {
+        return true;
+    }
+    let Some(stem) = from.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    from.extension() == to.extension()
+        && to
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix(stem))
+            .and_then(|s| s.trim().strip_prefix('('))
+            .and_then(|s| s.strip_suffix(')'))
+            .is_some_and(|s| s.parse::<usize>().is_ok())
+}
+
 pub(super) struct RecycleDraft {
     pub(super) paths: Vec<PathBuf>,
     original: Vec<FileIdentity>,
@@ -290,24 +360,69 @@ impl App {
         }
         Ok(())
     }
-    fn shell_result(&mut self, paths: &[PathBuf], outcome: platform::ShellResult, deleting: bool) {
-        let result = outcome.result;
-        if !outcome.files_may_have_changed {
-            if let Err(e) = result {
-                self.notify(e);
-            }
-            return;
+    fn prepare_shell(&mut self, draft: &RecycleDraft) -> Result<(), String> {
+        self.check_files(&draft.paths)?;
+        draft.verify()?;
+        self.library.begin_shell(&draft.paths, &draft.original)?;
+        if let Err(e) = draft.verify() {
+            self.library.finish_shell(&draft.paths, false)?;
+            return Err(e);
         }
-        match self.library.reconcile(paths) {
-            Ok(count) => match result {
+        Ok(())
+    }
+
+    fn shell_result(&mut self, paths: &[PathBuf], outcome: platform::ShellResult, deleting: bool) {
+        let changed = outcome.files_may_have_changed;
+        match self.library.finish_shell(paths, changed) {
+            Ok(count) => match outcome.result {
                 Err(err) => self.notify(err),
                 Ok(()) if deleting => self.notify(format!("已回收 {count} / {} 项", paths.len())),
                 Ok(()) if count > 0 => self.notify(format!("已移出 {count} 项")),
                 _ => {}
             },
-            Err(e) => self.notify(format!("更新收纳记录失败 · {e}")),
+            Err(e) => self.notify(format!("外部操作待核对，请重启 · {e}")),
         }
-        self.reload_files(true);
+        if changed {
+            self.reload_files(true);
+        }
+    }
+
+    fn drag_out(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        let draft = RecycleDraft::capture(organize::Operation::top_level(paths)?)?;
+        let before = self
+            .prefs
+            .watch
+            .then(|| self.desktop_path().and_then(DesktopBefore::capture))
+            .flatten();
+        self.prepare_shell(&draft)?;
+        platform::toggle_input(self.hwnd, true);
+        let result = platform::drag(&draft.paths);
+        platform::toggle_input(self.hwnd, false);
+        self.pass = false;
+        self.drag_finished = true;
+        let check = self.prefs.watch && result.files_may_have_changed;
+        self.shell_result(&draft.paths, result, false);
+        if check && self.library.load_error().is_none() {
+            if let Some(arrivals) = before.and_then(|snap| snap.arrivals(&draft).ok()) {
+                let mut uncertain = Vec::new();
+                for (path, verified) in arrivals {
+                    self.watch_restored(&path);
+                    if !verified {
+                        uncertain.push(leaf(&path));
+                    }
+                }
+                if !uncertain.is_empty() {
+                    self.notify(format!(
+                        "以下桌面文件可能是拖出的副本，已跳过自动收纳，请核对 · {}",
+                        uncertain.join("、")
+                    ));
+                }
+            } else {
+                self.watch = Watch::default();
+                self.notify("无法核对桌面变化，将重新记录已有文件。请检查本次拖出的项目。");
+            }
+        }
+        Ok(())
     }
     pub fn confirm_recycle(&mut self, ctx: &Context) {
         let Some(RecycleDraft { paths, .. }) = self.recycling.as_ref() else {
@@ -379,7 +494,7 @@ impl App {
             self.recycling = None;
         } else if confirmed {
             let draft = self.recycling.take().unwrap();
-            if let Err(e) = self.check_files(&draft.paths).and_then(|()| draft.verify()) {
+            if let Err(e) = self.prepare_shell(&draft) {
                 self.notify(e);
                 self.reload_files(false);
                 return;
@@ -499,32 +614,15 @@ impl App {
                     self.notify(e);
                     return;
                 }
-                match RecycleDraft::capture(paths) {
+                match organize::Operation::top_level(paths).and_then(RecycleDraft::capture) {
                     Ok(draft) => self.recycling = Some(draft),
                     Err(e) => self.notify(e),
                 }
             }
             Drag(paths) => {
-                if let Err(e) = self.check_files(&paths) {
-                    self.notify(e);
-                    return;
+                if let Err(err) = self.drag_out(paths) {
+                    self.notify(err);
                 }
-                platform::toggle_input(self.hwnd, true);
-                let result = platform::drag(&paths);
-                platform::toggle_input(self.hwnd, false);
-                self.pass = false;
-                self.drag_finished = true;
-                if self.prefs.watch && result.files_may_have_changed {
-                    if let Some(desktop) = self.desktop_path() {
-                        for name in paths.iter().filter_map(|p| p.file_name()) {
-                            let dest = desktop.join(name);
-                            if dest.exists() {
-                                self.watch_restored(&dest);
-                            }
-                        }
-                    }
-                }
-                self.shell_result(&paths, result, false);
             }
             Filter => self.refresh(),
             Refresh => {
@@ -958,6 +1056,7 @@ impl App {
             &self.library.tags,
             &self.library.mappings,
             &self.icons,
+            self.prefs_save.failed(),
         ) else {
             return;
         };
@@ -1085,6 +1184,57 @@ mod folder_tests {
                 assert!(create_child_folder(dir, rejected).is_err(), "{rejected}");
             }
             assert_eq!(dir.read_dir().unwrap().count(), 2);
+        });
+    }
+}
+
+#[cfg(test)]
+mod shell_drop_tests {
+    use super::*;
+    #[test]
+    fn unrelated_names_replacements_and_explorer_renames_are_distinct() {
+        library::tests::fixture(|dir| {
+            let desktop = dir.join("desktop");
+            let other = dir.join("elsewhere");
+            fs::create_dir(&desktop).unwrap();
+            fs::create_dir(&other).unwrap();
+            let file = dir.join("report.pdf");
+            let unrelated = desktop.join("report.pdf");
+            fs::write(&file, "original").unwrap();
+            fs::write(&unrelated, "older").unwrap();
+            let original = RecycleDraft::capture(vec![file.clone()]).unwrap();
+            let snapshot = DesktopBefore::capture(desktop.clone()).unwrap();
+            let outside = other.join("report.pdf");
+            fs::rename(&file, &outside).unwrap();
+            assert!(snapshot.arrivals(&original).unwrap().is_empty());
+            let renamed = desktop.join("report (2).pdf");
+            fs::rename(&outside, &renamed).unwrap();
+            assert_eq!(
+                snapshot.arrivals(&original).unwrap(),
+                vec![(renamed.clone(), true)]
+            );
+            let snapshot = DesktopBefore::capture(desktop.clone()).unwrap();
+            fs::rename(&unrelated, dir.join("older")).unwrap();
+            fs::rename(&renamed, &unrelated).unwrap();
+            assert_eq!(
+                snapshot.arrivals(&original).unwrap(),
+                vec![(unrelated, true)]
+            );
+        });
+    }
+    #[test]
+    fn a_new_copy_requires_a_matching_stamp_and_filename() {
+        library::tests::fixture(|dir| {
+            let desktop = dir.join("desktop");
+            fs::create_dir(&desktop).unwrap();
+            let p = dir.join("a.docx");
+            fs::write(&p, "doc").unwrap();
+            let draft = RecycleDraft::capture(vec![p.clone()]).unwrap();
+            let before = DesktopBefore::capture(desktop.clone()).unwrap();
+            let copy = desktop.join("a (3).docx");
+            fs::copy(&p, &copy).unwrap();
+            fs::copy(&p, desktop.join("b.docx")).unwrap();
+            assert_eq!(before.arrivals(&draft).unwrap(), vec![(copy, false)]);
         });
     }
 }

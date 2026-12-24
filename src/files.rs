@@ -143,6 +143,14 @@ impl DirectoryState {
     }
 }
 
+#[derive(Default, Debug, PartialEq)]
+pub(super) enum PanelDrop {
+    #[default]
+    Blocked,
+    Blank,
+    Folder(PathBuf),
+}
+
 #[derive(Default)]
 pub struct Files {
     pub(super) directory: DirectoryState,
@@ -171,7 +179,7 @@ pub struct Files {
     folder_target: Option<PathBuf>,
     drag_area: Option<Rect>,
     drop_position: Pos2,
-    pub hovered_folder: Option<PathBuf>,
+    pub(super) panel_drop: PanelDrop,
     menu: Option<Menu>,
     look: Option<Look>,
     action: Option<Action>,
@@ -709,7 +717,7 @@ impl Files {
         self.target = name;
         self.folder_target = folder;
         self.drag_area = Some(bounds.expand(3.));
-        self.hovered_folder = None;
+        self.panel_drop = PanelDrop::Blocked;
     }
     pub(super) fn search_filter(&self) -> &'static str {
         FILTERS[self.filter]
@@ -743,6 +751,7 @@ impl Files {
         self.drag_paths.clear();
         self.signature.clear();
         self.visible_paths.clear();
+        self.panel_drop = PanelDrop::Blocked;
         self.order = FileOrder::default();
         self.clear_selection();
         self.filter = 0;
@@ -1650,42 +1659,16 @@ impl Files {
             && self.target.is_none()
             && self.folder_target.is_none()
             && self.drag_paths.iter().all(|p| app(p));
-        if was_dragging && ui.is_enabled() {
-            if released {
-                if let Some(folder) = &self.folder_target {
-                    self.action = Some(Action::Move(self.drag_paths.clone(), folder.clone()));
-                } else if let Some(target) = &self.target {
-                    self.action = Some(Action::Tag(self.drag_paths.clone(), target.clone()));
-                }
-            } else if let Some(pos) = pointer {
-                let p = ui
-                    .ctx()
-                    .layer_painter(LayerId::new(Order::Tooltip, Id::new("tag-drag")));
-                if self.drag_area.is_some_and(|r| !r.contains(pos))
-                    && ui.input(|i| i.pointer.primary_down())
-                {
-                    self.action = Some(Action::Drag(std::mem::take(&mut self.drag_paths)));
-                }
-                let count = self.drag_paths.len();
-                if count != 0 {
-                    let msg = if let Some(folder) = &self.folder_target {
-                        format!("移动 {count} 项到 {}", crate::leaf(folder))
-                    } else if let Some(t) = &self.target {
-                        format!("更改标签 · {count} → {t}")
-                    } else {
-                        format!("{count} {}", tr("个"))
-                    };
-                    let b = rect(
-                        pos.x + 13.,
-                        pos.y + 8.,
-                        width(&p, &msg, 12., true) + 24.,
-                        28.,
-                    );
-                    shape(&p, b, 10, gray(45), gray(129));
-                    center(&p, b.center(), msg, 12., gray(245), true);
-                }
-            }
-        }
+        // Only the content area may accept a drop. Refine this default after
+        // hit-testing the actual cards, before dispatching either drag source.
+        self.panel_drop = if (external || was_dragging)
+            && !self.directory.blocked()
+            && body.shrink2(vec2(8., 1.)).contains(self.drop_position)
+        {
+            PanelDrop::Blank
+        } else {
+            PanelDrop::Blocked
+        };
         // Raw egui input is shared even when a modal has disabled this panel.
         let enabled = ui.is_enabled()
             && self.look.is_none()
@@ -1862,28 +1845,30 @@ impl Files {
                                 apps,
                                 search,
                                 over,
-                                library.file_colors().get(&item.path).copied(),
+                                library.file_color(&item.path),
                             );
                         }
                         if !enabled {
                             continue;
                         }
-                        if item.is_dir
-                            && tile.is_none()
-                            && (external || was_dragging && !self.drag_paths.contains(&item.path))
+                        if (external || was_dragging)
                             && body.intersect(cell).contains(self.drop_position)
                         {
-                            self.hovered_folder = Some(item.path.clone());
-                            shape(
-                                ui.painter(),
-                                cell,
-                                11,
-                                Color32::from_rgba_unmultiplied(33, 139, 255, 42),
-                                Color32::from_rgb(89, 174, 255),
-                            );
-                            if was_dragging && released {
-                                self.action =
-                                    Some(Action::Move(self.drag_paths.clone(), item.path.clone()));
+                            if !item.is_dir
+                                || tile.is_some()
+                                || self.drag_paths.contains(&item.path)
+                                || self.directory.blocked()
+                            {
+                                self.panel_drop = PanelDrop::Blocked;
+                            } else {
+                                self.panel_drop = PanelDrop::Folder(item.path.clone());
+                                shape(
+                                    ui.painter(),
+                                    cell,
+                                    11,
+                                    Color32::from_rgba_unmultiplied(33, 139, 255, 42),
+                                    Color32::from_rgb(89, 174, 255),
+                                );
                             }
                         }
                         if group_drag
@@ -2078,6 +2063,49 @@ impl Files {
                     }
                 });
         }
+        if was_dragging && r.contains(self.drop_position) {
+            self.folder_target = match &self.panel_drop {
+                PanelDrop::Folder(path) => Some(path.clone()),
+                PanelDrop::Blank => self.folder_target.take(),
+                PanelDrop::Blocked => None,
+            };
+        }
+        if was_dragging && enabled {
+            if released {
+                if let Some(folder) = &self.folder_target {
+                    self.action = Some(Action::Move(self.drag_paths.clone(), folder.clone()));
+                } else if let Some(target) = &self.target {
+                    self.action = Some(Action::Tag(self.drag_paths.clone(), target.clone()));
+                }
+            } else if let Some(pos) = pointer {
+                let p = ui
+                    .ctx()
+                    .layer_painter(LayerId::new(Order::Tooltip, Id::new("tag-drag")));
+                if self.drag_area.is_some_and(|r| !r.contains(pos))
+                    && ui.input(|i| i.pointer.primary_down())
+                {
+                    self.action = Some(Action::Drag(std::mem::take(&mut self.drag_paths)));
+                }
+                let count = self.drag_paths.len();
+                if count != 0 {
+                    let msg = if let Some(folder) = &self.folder_target {
+                        format!("移动 {count} 项到 {}", crate::leaf(folder))
+                    } else if let Some(t) = &self.target {
+                        format!("更改标签 · {count} → {t}")
+                    } else {
+                        format!("{count} {}", tr("个"))
+                    };
+                    let b = rect(
+                        pos.x + 13.,
+                        pos.y + 8.,
+                        width(&p, &msg, 12., true) + 24.,
+                        28.,
+                    );
+                    shape(&p, b, 10, gray(45), gray(129));
+                    center(&p, b.center(), msg, 12., gray(245), true);
+                }
+            }
+        }
         if released || !ui.input(|i| i.pointer.primary_down()) {
             self.mark = None;
         }
@@ -2240,11 +2268,17 @@ impl Files {
         // unrecorded children, and create references for them.
         let can_untag = matches!(menu.page, MenuPage::Tags)
             && if batch {
-                let records: HashSet<_> = library.items.iter().map(|i| &i.path).collect();
+                let records: HashSet<_> = library
+                    .items
+                    .iter()
+                    .map(|i| crate::library::path_key(&i.path))
+                    .collect();
                 self.selected.iter().all(|path| {
-                    records.contains(path)
+                    records.contains(&crate::library::path_key(path))
                         && tiles.get(path).is_none_or(|tile| {
-                            tile.children.iter().all(|i| records.contains(&i.path))
+                            tile.children
+                                .iter()
+                                .all(|i| records.contains(&crate::library::path_key(&i.path)))
                         })
                 })
             } else {
@@ -2391,11 +2425,7 @@ impl Files {
                             if row(
                                 ui,
                                 &tr("颜色标记…"),
-                                library
-                                    .file_colors()
-                                    .get(&path)
-                                    .copied()
-                                    .map(file_color_swatch),
+                                library.file_color(&path).map(file_color_swatch),
                                 false,
                             ) {
                                 menu.page = MenuPage::FileColors;
@@ -2848,6 +2878,85 @@ mod tests {
         );
         ctx.set_fonts(fonts);
         ctx
+    }
+
+    #[test]
+    fn only_body_whitespace_and_folder_cards_accept_mapped_drops() {
+        let bounds = rect(0., 0., 960., 640.);
+        let mapped = PathBuf::from("mapped");
+        let folder = mapped.join("folder");
+        let mut row = Item {
+            path: folder.clone(),
+            is_dir: true,
+            ..Default::default()
+        };
+        for external in [false, true] {
+            for (point, directory, expected) in [
+                (pos2(931., 26.), true, PanelDrop::Blocked), // close button
+                (pos2(782., 26.), true, PanelDrop::Blocked), // toolbar
+                (pos2(330., 620.), true, PanelDrop::Blocked), // footer
+                (pos2(90., 125.), false, PanelDrop::Blocked), // regular file
+                (pos2(90., 125.), true, PanelDrop::Folder(folder.clone())),
+                (pos2(750., 490.), true, PanelDrop::Blank),
+            ] {
+                row.is_dir = directory;
+                let ctx = panel_context();
+                let mut files = Files {
+                    linked: true,
+                    ..Default::default()
+                };
+                let mut moved = None;
+                for pressed in [true, false] {
+                    let mut input = RawInput {
+                        screen_rect: Some(bounds),
+                        ..Default::default()
+                    };
+                    let at = if pressed { pos2(650., 440.) } else { point };
+                    input.events.push(Event::PointerMoved(at));
+                    if external {
+                        if !pressed {
+                            input.dropped_files.push(DroppedFile {
+                                path: Some("source".into()),
+                                ..Default::default()
+                            });
+                        }
+                    } else {
+                        input.events.push(Event::PointerButton {
+                            pos: at,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        });
+                        if !pressed {
+                            files.drag_paths = vec!["source".into()];
+                        }
+                    }
+                    let _ = ctx.run(input, |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            files.drag_target(None, Some(mapped.clone()), bounds, at);
+                            if let Some(Action::Move(_, path)) = files.ui(
+                                ui,
+                                bounds,
+                                "mapped",
+                                std::slice::from_ref(&row),
+                                &Library::default(),
+                                false,
+                                false,
+                            ) {
+                                moved = Some(path);
+                            }
+                        });
+                    });
+                }
+                assert_eq!(files.panel_drop, expected, "{point:?} external={external}");
+                let wanted = match expected {
+                    PanelDrop::Folder(p) if !external => Some(p),
+                    PanelDrop::Blank if !external => Some(mapped.clone()),
+                    _ => None,
+                };
+                assert_eq!(moved, wanted, "{point:?} external={external}");
+            }
+        }
     }
 
     #[test]

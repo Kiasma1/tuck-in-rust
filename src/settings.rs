@@ -369,6 +369,7 @@ fn rules(ui: &mut Ui, tags: &[Tag], out: &mut Option<Action>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     screen: Rect,
@@ -377,6 +378,7 @@ pub fn show(
     tags: &[Tag],
     maps: &[PathBuf],
     icons: &Icons,
+    save_failed: bool,
 ) -> Option<Action> {
     let mut out = None;
     let card = at(
@@ -461,10 +463,14 @@ pub fn show(
     left_text(
         &ui.painter().with_clip_rect(foot_clip),
         brand.right_center(),
-        format!(" · {}", t("settingsSavedHint")),
+        if save_failed {
+            " · 未保存，自动收纳已暂停，正在重试…".into()
+        } else {
+            format!(" · {}", t("settingsSavedHint"))
+        },
         11.,
-        false,
-        130,
+        save_failed,
+        if save_failed { 245 } else { 130 },
     );
     let body_r = rect(x + 1., y + 56., w - 2., h - 110.);
     let mut body = ui.new_child(
@@ -861,6 +867,7 @@ mod tests {
                                 &[],
                                 &[],
                                 &icons,
+                                false,
                             );
                         });
                 },

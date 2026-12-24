@@ -99,20 +99,41 @@ impl SavedPrefs {
     }
 }
 
+// A lock on settings.json need not prevent us from recording a failed save.
+// Never resume automatic moves from stale settings after such a failure.
+const UNSAVED_PREFS: &str = "settings-unsaved.flag";
+
 impl Prefs {
     fn write(&self, dir: &Path) -> std::io::Result<()> {
         library::atomic_write(&dir.join("settings.json"), |out| {
             Ok(serde_json::to_writer_pretty(out, self)?)
-        })
+        })?;
+        match fs::remove_file(dir.join(UNSAVED_PREFS)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     // Only a missing file is a first launch. Never turn a failed read into Move.
     fn load(dir: &Path, confirm_reset: impl FnOnce(&str) -> bool) -> Result<Option<Self>, String> {
         use std::io::Write;
+        let paused = dir
+            .join(UNSAVED_PREFS)
+            .try_exists()
+            .map_err(|e| format!("无法确认上次设置是否已保存，自动收纳未启动。{e}"))?;
+        let safe_mode = |mut prefs: Self| {
+            if paused {
+                prefs.watch = false;
+                prefs.copy = true;
+            }
+            Some(prefs)
+        };
         let path = dir.join("settings.json");
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(Self::default())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(safe_mode(Self::default()))
+            }
             Err(e) => {
                 return Err(format!(
                     "无法读取 {}，请检查访问权限后重新启动。{e}",
@@ -121,7 +142,7 @@ impl Prefs {
             }
         };
         let error = match serde_json::from_slice::<SavedPrefs>(&bytes) {
-            Ok(saved) => return Ok(Some(saved.resolve())),
+            Ok(saved) => return Ok(safe_mode(saved.resolve())),
             Err(e) => e,
         };
         let backup = dir.join(format!(
@@ -199,17 +220,21 @@ struct Shot {
 }
 type DirectoryReader = std::sync::mpsc::Receiver<std::io::Result<library::DirectoryListing>>;
 
-// Only panel dimensions can change continuously during a resize. A failed
-// write is retried on exit or the next edit, never on every idle frame.
+// Resize writes can wait for release. Failed writes pause automatic collection
+// and are retried after a short delay, on another edit and before shutdown.
 #[derive(Default, PartialEq, Debug)]
 enum PrefsSave {
     #[default]
     Saved,
     Resizing,
-    RetryOnExit,
+    RetryAt(Instant),
 }
 
 impl PrefsSave {
+    fn failed(&self) -> bool {
+        matches!(self, Self::RetryAt(_))
+    }
+
     fn update(
         &mut self,
         mut previous: Prefs,
@@ -221,23 +246,57 @@ impl PrefsSave {
             previous.bubble = current.bubble;
             previous.top_h = current.top_h;
             if pointer_down && *current == previous {
-                *self = Self::Resizing;
+                if !self.failed() {
+                    *self = Self::Resizing;
+                }
                 return Ok(());
             }
-            *self = Self::RetryOnExit;
-        } else if pointer_down || *self != Self::Resizing {
-            return Ok(());
+            *self = Self::Resizing;
+        } else {
+            match self {
+                Self::RetryAt(at) if Instant::now() >= *at => {}
+                Self::Resizing if !pointer_down => {}
+                _ => return Ok(()),
+            }
         }
         self.flush(current, dir)
     }
 
     fn flush(&mut self, prefs: &Prefs, dir: &Path) -> std::io::Result<()> {
         if *self != Self::Saved {
-            *self = Self::RetryOnExit;
-            prefs.write(dir)?;
+            if let Err(e) = prefs.write(dir) {
+                *self = Self::RetryAt(Instant::now() + Duration::from_secs(3));
+                // An unwritable directory may block this too. The exit prompt
+                // checks for the marker before describing the next startup.
+                let _ = fs::File::create_new(dir.join(UNSAVED_PREFS));
+                return Err(e);
+            }
             *self = Self::Saved;
         }
         Ok(())
+    }
+
+    fn allow_exit(
+        &mut self,
+        prefs: &Prefs,
+        dir: &Path,
+        confirm: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        let Err(error) = self.flush(prefs, dir) else {
+            return true;
+        };
+        let next = if dir.join(UNSAVED_PREFS).is_file() {
+            "下次启动将关闭自动收纳并使用复制模式。"
+        } else {
+            "无法写入暂停标记。下次启动将沿用旧设置，可能自动移动文件。"
+        };
+        if confirm(&format!(
+            "设置仍未保存。{error}\n{next}\n\n确定放弃本次更改并退出？取消将保留当前设置并继续重试。"
+        )) {
+            *self = Self::Saved;
+            return true;
+        }
+        false
     }
 }
 
@@ -356,7 +415,7 @@ fn main() -> eframe::Result {
             .unwrap_or_else(|| dir.clone())
             .join("DeskTag收纳箱")
     };
-    let mut library = Library::load(&dir, &root);
+    let mut library = Library::load_in(&dir, &root, sandbox);
     match library
         .review_interrupted(|message| confirm_warning("Tuck In · 核对中断的传输", &message))
     {
@@ -424,6 +483,12 @@ fn main() -> eframe::Result {
             let mut files = files::Files::default();
             files.set_dir(&dir);
             let mut info = library.load_error().map(|s| (s.to_owned(), Instant::now()));
+            if dir.join(UNSAVED_PREFS).is_file() && info.is_none() {
+                info = Some((
+                    "上次设置未保存，已关闭自动收纳并使用复制模式。".into(),
+                    Instant::now(),
+                ));
+            }
             if check.is_none() {
                 platform::watch_cursor(ctx.clone());
             }
@@ -974,7 +1039,7 @@ impl App {
             let results = self.view.search_results(&self.path);
             let linked = matches!(self.view, View::Map(_)) || self.view == View::Search && !results;
             let folder_target = self.drop_folder.clone().or_else(|| {
-                if linked && !self.files.directory.blocked() && r.contains(pointer) {
+                if !self.files.directory.blocked() && r.contains(pointer) {
                     self.folder().cloned()
                 } else {
                     None
@@ -1107,6 +1172,55 @@ mod prefs_tests {
             fs::remove_dir(blocked.join("settings.json")).unwrap();
             save.flush(&prefs, &blocked).unwrap();
             assert_eq!(read_settings(&blocked), prefs);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_settings_pause_moves_across_restart_and_retry_before_exit() {
+        use std::os::windows::fs::OpenOptionsExt;
+        library::tests::fixture(|dir| {
+            let mut state = PrefsSave::default();
+            let moving = Prefs {
+                watch: true,
+                ..Prefs::default()
+            };
+            moving.write(dir).unwrap();
+            let lock = || {
+                fs::File::options()
+                    .read(true)
+                    .share_mode(1)
+                    .open(dir.join("settings.json"))
+                    .unwrap()
+            };
+            let stopped = Prefs {
+                copy: true,
+                ..Prefs::default()
+            };
+            let guard = lock();
+            assert!(state.update(moving.clone(), &stopped, false, dir).is_err());
+            assert!(state.failed());
+            assert_eq!(read_settings(dir), stopped);
+            assert!(!state.allow_exit(&stopped, dir, |msg| {
+                assert!(msg.contains("关闭自动收纳"));
+                false
+            }));
+            assert!(state.failed());
+            drop(guard);
+            state = PrefsSave::RetryAt(Instant::now());
+            state.update(stopped.clone(), &stopped, false, dir).unwrap();
+            assert!(!state.failed() && !dir.join(UNSAVED_PREFS).exists());
+            assert_eq!(read_settings(dir), stopped);
+
+            let guard = lock();
+            assert!(state.update(stopped.clone(), &moving, false, dir).is_err());
+            let mut resized = moving.clone();
+            resized.bubble[0] = 800.;
+            state.update(moving, &resized, true, dir).unwrap();
+            assert!(state.failed());
+            assert!(state.allow_exit(&resized, dir, |_| true));
+            drop(guard);
+            assert_eq!(read_settings(dir), stopped);
         });
     }
 

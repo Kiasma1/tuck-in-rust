@@ -37,6 +37,25 @@ impl Watch {
         }
     }
 
+    // Enabling the watcher establishes the baseline immediately, even with
+    // Settings open. Existing files are never candidates. A busy UI delays
+    // all further observations until collection is allowed again.
+    fn sample(&mut self, base: &Path, paused: bool) -> Vec<(PathBuf, FileIdentity)> {
+        if paused && self.ready {
+            return Vec::new();
+        }
+        let paths = fs::read_dir(base)
+            .and_then(|entries| entries.map(|entry| entry.map(|e| e.path())).collect());
+        match paths {
+            Ok(snapshot) => self.poll(snapshot, FileIdentity::read),
+            Err(_) => {
+                // Never treat existing files on a reconnected drive as new.
+                *self = Self::default();
+                Vec::new()
+            }
+        }
+    }
+
     fn poll(
         &mut self,
         paths: Vec<PathBuf>,
@@ -231,18 +250,11 @@ impl App {
     }
 
     pub(super) fn watch_tick(&mut self) {
-        if self.organize.is_some()
-            || self.transfer.is_some()
-            || self.new_folder.is_some()
-            || self.recycling.is_some()
-            || self.editor.is_some()
-            || self.tag_scan.is_some()
-            || self.settings
-            || self.files.active()
+        if !self.prefs.watch
+            || self.prefs_save.failed()
+            || self.shot.is_some()
+            || self.library.load_error().is_some()
         {
-            return;
-        }
-        if !self.prefs.watch || self.shot.is_some() || self.library.load_error().is_some() {
             self.watch = Watch::default();
             return;
         }
@@ -250,21 +262,15 @@ impl App {
             self.watch = Watch::default();
             return;
         };
-        // If the desktop is offline or unreadable, start a fresh baseline on
-        // reconnection. Existing files must not become new arrivals.
-        let Ok(entries) = fs::read_dir(&base) else {
-            self.watch = Watch::default();
-            return;
-        };
-        let mut snapshot = Vec::new();
-        for entry in entries {
-            let Ok(entry) = entry else {
-                self.watch = Watch::default();
-                return;
-            };
-            snapshot.push(entry.path());
-        }
-        let mut ready = self.watch.poll(snapshot, FileIdentity::read);
+        let paused = self.organize.is_some()
+            || self.transfer.is_some()
+            || self.new_folder.is_some()
+            || self.recycling.is_some()
+            || self.editor.is_some()
+            || self.tag_scan.is_some()
+            || self.settings
+            || self.files.active();
+        let mut ready = self.watch.sample(&base, paused);
         if ready.is_empty() {
             return;
         }
@@ -356,6 +362,32 @@ mod tests {
             .map(|(p, _)| p)
             .collect()
         }
+    }
+
+    #[test]
+    fn enabling_in_settings_captures_existing_files_but_waits_to_collect() {
+        library::tests::fixture(|desktop| {
+            let old = desktop.join("old.txt");
+            let new = desktop.join("new.txt");
+            fs::write(&old, b"old").unwrap();
+            let mut watch = Watch::default();
+            assert!(watch.sample(desktop, true).is_empty());
+            fs::write(&new, b"new").unwrap();
+            for _ in 0..5 {
+                assert!(watch.sample(desktop, true).is_empty());
+            }
+            for _ in 0..2 {
+                assert!(watch.sample(desktop, false).is_empty());
+            }
+            let id = FileIdentity::read(&new).unwrap();
+            assert_eq!(watch.sample(desktop, false), [(new.clone(), id)]);
+            assert!(old.exists() && new.exists());
+            assert!(watch.sample(&desktop.join("missing"), false).is_empty());
+            assert!(!watch.ready);
+            for _ in 0..5 {
+                assert!(watch.sample(desktop, false).is_empty());
+            }
+        });
     }
 
     #[test]

@@ -271,6 +271,9 @@ impl Batch {
                 _ => continue,
             };
             report(*index, result, signature);
+            if lib.load_error().is_some() {
+                break;
+            }
         }
     }
 }
@@ -554,7 +557,7 @@ impl Sheet {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.worker = None;
-                    app.library = Library::load(&app.dir, &app.library.root);
+                    app.library = Library::load_in(&app.dir, &app.library.root, app.sandbox);
                     app.reload_files(true);
                     self.fatal = Some("任务中断，请检查桌面和收纳目录，再重新扫描".to_string());
                     break;
