@@ -820,7 +820,8 @@ impl Library {
                 library.sandbox = sandbox;
                 library.recover_transfer();
                 library.recover_shell();
-                library.refresh();
+                // Present the saved snapshot immediately. MetadataRefresh
+                // checks ordinary rows off-thread, separately from recovery.
                 return library;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -866,15 +867,6 @@ impl Library {
         }
         atomic_write(&self.config, |out| Ok(serde_json::to_writer(out, self)?))
             .map_err(|e| format!("无法保存 {}，{e}", self.config.display()))
-    }
-
-    pub fn refresh(&mut self) {
-        // Preserve restore records even if a drive goes offline.
-        for item in &mut self.items {
-            if let Ok(meta) = item.path.metadata() {
-                item.update(&meta);
-            }
-        }
     }
 
     pub(crate) fn data_root(&self) -> PathBuf {
@@ -936,7 +928,6 @@ impl Library {
                 lib.items = next.items;
                 lib.origins = next.origins;
             }
-            lib.refresh();
         })
     }
 
@@ -1561,7 +1552,7 @@ impl Library {
         &mut self,
         paths: &[PathBuf],
         color: Option<FileColor>,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         if paths.is_empty() {
             return Err("请选择文件".into());
         }
@@ -1570,8 +1561,9 @@ impl Library {
             self.check_source(path)
                 .map_err(|error| format!("{} · {error}", path.display()))?;
         }
+        let count = selected.len();
         if selected.values().all(|path| self.file_color(path) == color) {
-            return Ok(());
+            return Ok(count);
         }
         self.edit(|lib| {
             lib.color_lookup.take();
@@ -1581,7 +1573,8 @@ impl Library {
                 lib.file_colors
                     .extend(selected.into_values().map(|p| (p.clone(), color)));
             }
-        })
+        })?;
+        Ok(count)
     }
 
     fn relocate_file_colors(&mut self, src: Option<&Path>, dst: &Path) {
@@ -2069,6 +2062,28 @@ pub(crate) mod tests {
             let stored = lib.collect(&child, None, false, false).unwrap();
             assert_eq!(lib.restore(&stored).unwrap(), child);
             assert_eq!(Library::load(&cfg, &lib.root).mappings, [mapped]);
+        });
+    }
+
+    #[test]
+    fn color_batch_counts_distinct_paths_and_rejects_protected_members_atomically() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let root = base.join("vault");
+            let mut lib = Library::load(&cfg, &root);
+            let path = base.join("Book.pdf");
+            fs::write(&path, b"keep").unwrap();
+            let paths = [path.clone(), base.join("book.PDF"), path.clone()];
+            for _ in 0..2 {
+                assert_eq!(lib.set_file_colors(&paths, Some(FileColor::Blue)), Ok(1));
+            }
+            let index = fs::read(&lib.config).unwrap();
+            let bad = [path.clone(), lib.config.clone()];
+            assert!(lib.set_file_colors(&bad, None).is_err());
+            assert_eq!(lib.file_color(&path), Some(FileColor::Blue));
+            assert_eq!(fs::read(&lib.config).unwrap(), index);
+            assert_eq!(lib.set_file_colors(&paths, None), Ok(1));
+            assert_eq!(fs::read(path).unwrap(), b"keep");
         });
     }
 

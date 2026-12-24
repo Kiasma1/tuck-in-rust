@@ -156,6 +156,9 @@ impl Usage {
 pub(super) struct DiskCache {
     root: PathBuf,
     limit: u64,
+    // Readers only touch this small per-slot journal. The writer holds usage
+    // across scans, eviction and atomic writes, but never hits during I/O.
+    hits: Mutex<HashMap<PathBuf, SystemTime>>,
     usage: Mutex<Usage>,
 }
 
@@ -164,6 +167,7 @@ impl DiskCache {
         Self {
             root,
             limit: CAPACITY,
+            hits: Mutex::default(),
             usage: Mutex::default(),
         }
     }
@@ -244,13 +248,8 @@ impl DiskCache {
             // Our payload stores ColorImage's premultiplied bytes exactly.
             Decoded::Pixels(ColorImage::from_rgba_premultiplied(size, image.as_raw()), 1)
         };
-        if let Ok(mut usage) = self.usage.lock() {
-            if !usage.scanned {
-                // Keep early hits without scanning the cache on the first read.
-                usage.record(slot, file_len, SystemTime::now());
-            } else if let Some((_, accessed)) = usage.entries.get_mut(&slot) {
-                *accessed = SystemTime::now();
-            }
+        if let Ok(mut hits) = self.hits.lock() {
+            hits.insert(slot, SystemTime::now());
         }
         Some(decoded)
     }
@@ -308,7 +307,7 @@ impl DiskCache {
         let mut usage = self.usage.lock().map_err(|_| io::ErrorKind::Other)?;
         self.checked_root(true)?;
         if !usage.scanned {
-            *usage = scan_usage(&self.root, &usage)?;
+            *usage = scan_usage(&self.root)?;
         }
         let slot = self.slot(path, kind);
 
@@ -334,6 +333,18 @@ impl DiskCache {
             return Ok(());
         }
 
+        // Include hits during the initial scan. Swapping the map takes constant
+        // time and leaves subsequent hits for the next writer.
+        let hits = self
+            .hits
+            .lock()
+            .map(|mut recent| std::mem::take(&mut *recent))
+            .unwrap_or_default();
+        for (path, at) in hits {
+            if let Some((_, used)) = usage.entries.get_mut(&path) {
+                *used = (*used).max(at);
+            }
+        }
         let replaced = usage.entries.get(&slot).map_or(0, |(len, _)| *len);
         if usage.bytes.saturating_sub(replaced).saturating_add(len) > self.limit {
             let mut candidates: Vec<_> = usage
@@ -448,7 +459,7 @@ fn managed_name(path: &Path) -> bool {
         .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
-fn scan_usage(dir: &Path, early: &Usage) -> io::Result<Usage> {
+fn scan_usage(dir: &Path) -> io::Result<Usage> {
     let mut usage = Usage::default();
     for item in fs::read_dir(dir)? {
         let item = item?;
@@ -458,11 +469,11 @@ fn scan_usage(dir: &Path, early: &Usage) -> io::Result<Usage> {
         }
         let meta = fs::symlink_metadata(&path)?;
         if plain_file(&meta) {
-            let accessed = early.entries.get(&path).map_or_else(
-                || meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                |(_, used)| *used,
+            usage.record(
+                path,
+                meta.len(),
+                meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             );
-            usage.record(path, meta.len(), accessed);
         }
     }
     usage.scanned = true;
@@ -637,6 +648,29 @@ mod tests {
 
     #[test]
     fn first_hit_after_restart_survives_the_first_eviction() {
+        check_first_eviction(|cache, path, stamp| {
+            assert!(cache.load(path, Kind::Photo, stamp).is_some());
+        });
+    }
+
+    #[test]
+    fn hit_while_writer_holds_usage_returns_immediately_and_survives_eviction() {
+        check_first_eviction(|cache, path, stamp| {
+            std::thread::scope(|scope| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let writer = cache.usage.lock().unwrap();
+                scope.spawn(move || {
+                    let _ = tx.send(cache.load(path, Kind::Photo, stamp).is_some());
+                });
+                // Always release the simulated writer, even if the reader regresses.
+                let result = rx.recv_timeout(Duration::from_secs(3));
+                drop(writer);
+                assert_eq!(result, Ok(true));
+            });
+        });
+    }
+
+    fn check_first_eviction(hit: impl FnOnce(&DiskCache, &Path, Stamp)) {
         crate::library::tests::fixture(|dir| {
             let root = dir.join("cache");
             let cache = DiskCache::new(root.clone());
@@ -662,7 +696,7 @@ mod tests {
             drop(cache);
             let mut restarted = DiskCache::new(root);
             restarted.limit = total + 64;
-            assert!(restarted.load(&paths[0], Kind::Photo, stamps[0]).is_some());
+            hit(&restarted, &paths[0], stamps[0]);
             assert!(!restarted.usage.lock().unwrap().scanned);
             restarted.store(&paths[2], Kind::Photo, stamps[2], &picture);
             for i in 0..3 {

@@ -116,15 +116,22 @@ impl Prefs {
 
     // Only a missing file is a first launch. Never turn a failed read into Move.
     fn load(dir: &Path, confirm_reset: impl FnOnce(&str) -> bool) -> Result<Option<Self>, String> {
-        use std::io::Write;
-        let paused = dir
-            .join(UNSAVED_PREFS)
+        use std::io::{Read, Write};
+        let marker = dir.join(UNSAVED_PREFS);
+        let paused = marker
             .try_exists()
             .map_err(|e| format!("无法确认上次设置是否已保存，自动收纳未启动。{e}"))?;
         let safe_mode = |mut prefs: Self| {
             if paused {
                 prefs.watch = false;
                 prefs.copy = true;
+                // Older markers are empty. A failed login rollback records the
+                // previous switch without consulting or changing the registry.
+                let mut value = [0; 2];
+                let read = fs::File::open(&marker).and_then(|mut f| f.read(&mut value));
+                if matches!(read, Ok(1)) && matches!(value[0], b'0' | b'1') {
+                    prefs.login = value[0] == b'1';
+                }
             }
             Some(prefs)
         };
@@ -262,17 +269,57 @@ impl PrefsSave {
         self.flush(current, dir)
     }
 
-    fn flush(&mut self, prefs: &Prefs, dir: &Path) -> std::io::Result<()> {
-        if *self != Self::Saved {
-            if let Err(e) = prefs.write(dir) {
-                *self = Self::RetryAt(Instant::now() + Duration::from_secs(3));
-                // An unwritable directory may block this too. The exit prompt
-                // checks for the marker before describing the next startup.
-                let _ = fs::File::create_new(dir.join(UNSAVED_PREFS));
-                return Err(e);
-            }
-            *self = Self::Saved;
+    fn change_login(
+        &mut self,
+        previous: bool,
+        current: &mut Prefs,
+        dir: &Path,
+        apply: impl FnOnce(bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // Never change the Run key while a save can still be discarded on exit.
+        if let Err(e) = self.persist(current, dir, None) {
+            // An error removing the unsaved marker can occur after the write.
+            // Restore the previous value or leave it queued for the next retry.
+            current.login = previous;
+            let _ = self.persist(current, dir, Some(previous));
+            return Err(format!("开机启动未更改。{e}"));
         }
+        if let Err(error) = apply(current.login) {
+            current.login = previous;
+            self.persist(current, dir, Some(previous))
+                .map_err(|e| format!("开机启动未更改。{error}。无法回写原设置。{e}"))?;
+            return Err(format!("开机启动未更改。{error}"));
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, prefs: &Prefs, dir: &Path) -> std::io::Result<()> {
+        if *self == Self::Saved {
+            return Ok(());
+        }
+        self.persist(prefs, dir, None)
+    }
+
+    fn persist(
+        &mut self,
+        prefs: &Prefs,
+        dir: &Path,
+        restore_login: Option<bool>,
+    ) -> std::io::Result<()> {
+        if let Err(e) = prefs.write(dir) {
+            *self = Self::RetryAt(Instant::now() + Duration::from_secs(3));
+            // An unwritable directory may block this too. The exit prompt
+            // checks for the marker before describing the next startup.
+            let marker = fs::File::create_new(dir.join(UNSAVED_PREFS));
+            if let (Ok(mut file), Some(previous)) = (marker, restore_login) {
+                use std::io::Write;
+                let _ = file
+                    .write_all(if previous { b"1" } else { b"0" })
+                    .and_then(|()| file.sync_all());
+            }
+            return Err(e);
+        }
+        *self = Self::Saved;
         Ok(())
     }
 
@@ -564,6 +611,9 @@ fn main() -> eframe::Result {
                 shot,
                 focus_search: false,
             };
+            if app.shot.is_none() {
+                app.metadata.restart(&app.library.items);
+            }
             if review && shown {
                 app.organize_dialog();
                 if let Some(sheet) = &mut app.organize {
@@ -712,6 +762,7 @@ impl App {
         self.info = Some((s.to_string(), Instant::now()));
     }
     fn close_panel(&mut self) {
+        self.search.leave_results();
         self.tag_counts = None;
         self.view = View::None;
         self.query.clear();
@@ -771,6 +822,9 @@ impl App {
         })
     }
     fn refresh(&mut self) {
+        if !self.view.search_results(&self.path) {
+            self.search.leave_results();
+        }
         self.tag_counts = None;
         if let Some(path) = self.folder().cloned() {
             if self.listed.as_ref() != Some(&path) {
@@ -1154,6 +1208,86 @@ mod prefs_tests {
             fs::remove_dir(blocked.join("settings.json")).unwrap();
             save.flush(&prefs, &blocked).unwrap();
             assert_eq!(read_settings(&blocked), prefs);
+        });
+    }
+
+    #[test]
+    fn login_waits_for_saved_settings_and_rolls_back_only_the_switch_on_system_error() {
+        library::tests::fixture(|dir| {
+            let mut state = PrefsSave::default();
+            let mut prefs = Prefs {
+                login: true,
+                ..Prefs::default()
+            };
+            let mut system = false;
+            state
+                .change_login(false, &mut prefs, dir, |on| {
+                    assert!(on && read_settings(dir).login);
+                    system = on;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(system && !state.failed());
+            prefs.copy = true;
+            prefs.login = false;
+            let err = state
+                .change_login(true, &mut prefs, dir, |on| {
+                    assert!(!on && !read_settings(dir).login);
+                    Err("registry denied".into())
+                })
+                .unwrap_err();
+            assert!(err.contains("registry denied"));
+            assert!(prefs.login && prefs.copy && !state.failed());
+            assert_eq!(read_settings(dir), prefs);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discarding_an_unsaved_login_change_never_touches_the_system() {
+        use std::os::windows::fs::OpenOptionsExt;
+        library::tests::fixture(|dir| {
+            let mut state = PrefsSave::default();
+            let mut prefs = Prefs::default();
+            prefs.write(dir).unwrap();
+            let lock = || {
+                fs::File::options()
+                    .read(true)
+                    .share_mode(1)
+                    .open(dir.join("settings.json"))
+                    .unwrap()
+            };
+            let guard = lock();
+            prefs.login = true;
+            let err = state
+                .change_login(false, &mut prefs, dir, |_| {
+                    panic!("must not change Run key")
+                })
+                .unwrap_err();
+            assert!(err.contains("开机启动未更改"));
+            assert!(!prefs.login && state.failed());
+            assert!(state.allow_exit(&prefs, dir, |_| true));
+            drop(guard);
+            assert!(!read_settings(dir).login);
+
+            // Also cover a lock arriving between the first save and rollback.
+            let mut guard = None;
+            prefs.login = true;
+            let err = state
+                .change_login(false, &mut prefs, dir, |_| {
+                    guard = Some(lock());
+                    Err("registry denied".into())
+                })
+                .unwrap_err();
+            assert!(err.contains("无法回写"));
+            assert!(!prefs.login && state.failed());
+            assert!(state.allow_exit(&prefs, dir, |_| true));
+            drop(guard);
+            assert_eq!(fs::read(dir.join(UNSAVED_PREFS)).unwrap(), b"0");
+            let recovered = read_settings(dir);
+            assert!(!recovered.login && !recovered.watch && recovered.copy);
+            recovered.write(dir).unwrap();
+            assert!(!dir.join(UNSAVED_PREFS).exists());
         });
     }
 

@@ -48,13 +48,31 @@ impl DesktopBefore {
     }
 
     fn arrivals(&self, draft: &RecycleDraft) -> std::io::Result<Vec<(PathBuf, bool)>> {
+        self.arrivals_with(draft, FileIdentity::read)
+    }
+
+    fn arrivals_with(
+        &self,
+        draft: &RecycleDraft,
+        identify: impl Fn(&Path) -> Option<FileIdentity>,
+    ) -> std::io::Result<Vec<(PathBuf, bool)>> {
         let mut found = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
-            let path = entry?.path();
-            let Some(now) = FileIdentity::read(&path) else {
+            let entry = entry?;
+            let path = entry.path();
+            let key = library::path_key(&path);
+            let Some(now) = identify(&path) else {
+                // A new name may still be locked by Explorer. Exclude it from
+                // automatic collection before it becomes readable again.
+                if !self.files.contains_key(&key)
+                    && !entry
+                        .metadata()
+                        .is_ok_and(|m| m.is_dir() || library::is_link(&m))
+                {
+                    found.push((path, false));
+                }
                 continue;
             };
-            let key = library::path_key(&path);
             if now.stamp.directory
                 || self
                     .files
@@ -302,6 +320,8 @@ impl App {
             match self.library.change_root(&path) {
                 Ok(()) => {
                     self.watch = Watch::default();
+                    self.metadata.restart(&self.library.items);
+                    self.search.invalidate();
                     self.close_panel();
                     self.notify("已切换保存目录，原文件保留在原处")
                 }
@@ -342,6 +362,9 @@ impl App {
         self.files.sync_groups(&mut self.library);
         self.directory = None;
         self.listed = None;
+        if files_may_have_changed {
+            self.metadata.discard_pending();
+        }
         self.search.after_operation(files_may_have_changed);
         self.refresh();
     }
@@ -522,13 +545,14 @@ impl App {
             Close => self.close_panel(),
             NewFolder => self.begin_new_folder(),
             ColorMark(paths, color) => {
-                let count = paths.len();
-                match self
-                    .check_files(&paths)
-                    .and_then(|()| self.library.set_file_colors(&paths, color))
-                {
-                    Ok(()) if color.is_some() => self.notify(format!("已标记 {count} 项")),
-                    Ok(()) => self.notify(format!("已清除 {count} 项的颜色标记")),
+                // The library validates each distinct source before the single index write.
+                if self.sandbox && !paths.iter().all(|p| self.allowed_path(p)) {
+                    self.notify("测试模式仅支持样例文件");
+                    return;
+                }
+                match self.library.set_file_colors(&paths, color) {
+                    Ok(count) if color.is_some() => self.notify(format!("已标记 {count} 项")),
+                    Ok(count) => self.notify(format!("已清除 {count} 项的颜色标记")),
                     Err(error) => self.notify(error),
                 }
             }
@@ -631,7 +655,7 @@ impl App {
                     self.listed = None;
                 } else {
                     self.files.invalidate_previews();
-                    self.library.refresh();
+                    self.metadata.restart(&self.library.items);
                     if self.view == View::Search {
                         self.search.invalidate();
                     }
@@ -1223,6 +1247,34 @@ mod shell_drop_tests {
             );
         });
     }
+    #[test]
+    fn unreadable_new_desktop_file_is_held_for_review_even_after_explorer_renames_it() {
+        library::tests::fixture(|dir| {
+            let desktop = dir.join("desktop");
+            fs::create_dir(&desktop).unwrap();
+            fs::write(desktop.join("existing.txt"), "old").unwrap();
+            let source = dir.join("report.txt");
+            fs::write(&source, "original").unwrap();
+            let draft = RecycleDraft::capture(vec![source.clone()]).unwrap();
+            let before = DesktopBefore::capture(desktop.clone()).unwrap();
+            let renamed = desktop.join("report (2).txt");
+            fs::rename(source, &renamed).unwrap();
+            fs::create_dir(desktop.join("directory")).unwrap();
+            fs::write(desktop.join("unrelated.txt"), "new").unwrap();
+            let pending = before
+                .arrivals_with(&draft, |path| {
+                    if path.ends_with("unrelated.txt") {
+                        FileIdentity::read(path)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            assert_eq!(pending, vec![(renamed.clone(), false)]);
+            assert_eq!(before.arrivals(&draft).unwrap(), vec![(renamed, true)]);
+        });
+    }
+
     #[test]
     fn a_new_copy_requires_a_matching_stamp_and_filename() {
         library::tests::fixture(|dir| {

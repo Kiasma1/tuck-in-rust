@@ -601,8 +601,7 @@ impl Search {
         self.previous.take();
         self.changes.clear();
         self.retry.clear();
-        self.checked.clear();
-        self.pending.clear();
+        self.leave_results();
         thread::spawn(move || scan(path, roots, mapped, read_cache, tx, cancel));
     }
 
@@ -681,6 +680,11 @@ impl Search {
             self.retry.push_back(path.to_owned());
         }
         true
+    }
+
+    pub(super) fn leave_results(&mut self) {
+        self.checked.clear();
+        self.pending.clear();
     }
 
     pub(super) fn pending(&self) -> &[PathBuf] {

@@ -5,19 +5,33 @@ pub(super) type FileStats = HashMap<PathBuf, std::io::Result<fs::Metadata>>;
 #[derive(Default)]
 pub(super) struct MetadataRefresh {
     cursor: usize,
+    search_cursor: usize,
+    remaining: usize,
     pending: Option<std::sync::mpsc::Receiver<FileStats>>,
+    discard: bool,
 }
 
 impl MetadataRefresh {
-    // Always check the current viewport, and walk the rest at a bounded rate.
-    // At most one read job can be in flight, even on an offline drive.
-    fn start(&mut self, visible: &[PathBuf], items: &[Item]) {
-        if self.pending.is_some() || items.is_empty() && visible.is_empty() {
+    pub(super) fn restart(&mut self, items: &[Item]) {
+        self.discard_pending();
+        self.cursor = 0;
+        self.search_cursor = 0;
+        self.remaining = items.len();
+    }
+
+    pub(super) fn discard_pending(&mut self) {
+        // Keep the receiver until the worker finishes. Switching back to the
+        // original vault must not resurrect its pre-switch reply.
+        self.discard = self.pending.is_some();
+    }
+
+    fn batch(paths: &mut Vec<PathBuf>, items: &[Item], cursor: &mut usize, limit: usize) {
+        if items.is_empty() {
+            *cursor = 0;
             return;
         }
-        let start = self.cursor % items.len().max(1);
-        let n = items.len().min(64);
-        let mut paths = visible.to_vec();
+        let start = *cursor % items.len();
+        let n = items.len().min(limit);
         paths.extend(
             items
                 .iter()
@@ -26,7 +40,45 @@ impl MetadataRefresh {
                 .take(n)
                 .map(|item| item.path.clone()),
         );
-        self.cursor = (start + n) % items.len().max(1);
+        *cursor = (start + n) % items.len();
+    }
+
+    // Check the viewport first. A startup/manual sweep walks the library
+    // across frames even when the panel is closed. During search, continue
+    // checking library rows whose type may no longer match the active filter.
+    fn schedule(
+        &mut self,
+        library: &[Item],
+        visible: &[PathBuf],
+        search: Option<(&mut search::Search, &[Item])>,
+        periodic: bool,
+    ) {
+        if self.pending.is_some() {
+            return;
+        }
+        let mut paths = Vec::new();
+        if periodic || self.remaining != 0 && self.cursor == 0 {
+            paths.extend_from_slice(visible);
+        }
+        if let Some((search, results)) = search {
+            paths.extend_from_slice(search.pending());
+            if periodic {
+                paths.extend(search.retry_paths());
+                Self::batch(&mut paths, results, &mut self.search_cursor, 64);
+            }
+        }
+        if self.remaining != 0 || periodic {
+            let n = if self.remaining == 0 {
+                64
+            } else {
+                self.remaining.min(64)
+            };
+            Self::batch(&mut paths, library, &mut self.cursor, n);
+            self.remaining = self.remaining.min(library.len()).saturating_sub(n);
+        }
+        if paths.is_empty() {
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending = Some(rx);
         std::thread::spawn(move || {
@@ -44,6 +96,9 @@ impl MetadataRefresh {
             return None;
         }
         self.pending = None;
+        if std::mem::take(&mut self.discard) {
+            return None;
+        }
         result.ok()
     }
 }
@@ -517,12 +572,6 @@ impl App {
         }
         let reset_watch = prev.watch != self.prefs.watch || prev.skip != self.prefs.skip;
         let retrying = self.prefs_save.failed();
-        if prev.login != self.prefs.login && !self.sandbox {
-            if let Err(e) = platform::autostart(self.prefs.login) {
-                self.prefs.login = prev.login;
-                self.notify(e)
-            }
-        }
         if prev.shortcut != self.prefs.shortcut {
             if let Some(t) = self.tray.as_mut() {
                 if !t.hotkey(self.prefs.shortcut) {
@@ -537,17 +586,36 @@ impl App {
         // A release frame can have no delta, or the handle may no longer
         // be drawn. Use the global button state rather than the hover area.
         let down = ctx.input(|i| i.pointer.primary_down());
-        if let Err(e) = self.prefs_save.update(prev, &self.prefs, down, &self.dir) {
+        let login_changed = prev.login != self.prefs.login && !self.sandbox;
+        let saved = if login_changed {
+            self.prefs_save.change_login(
+                prev.login,
+                &mut self.prefs,
+                &self.dir,
+                platform::autostart,
+            )
+        } else {
+            self.prefs_save
+                .update(prev, &self.prefs, down, &self.dir)
+                .map_err(|e| e.to_string())
+        };
+        if self.prefs_save.failed() {
             self.watch = Watch::default();
-            if !retrying {
-                self.notify(format!("设置未保存，自动收纳已暂停。{e}"));
+            if let Err(e) = saved {
+                if !retrying || login_changed {
+                    self.notify(format!("设置未保存，自动收纳已暂停。{e}"));
+                }
             }
-        } else if !self.prefs_save.failed() && (reset_watch || retrying) {
+            return;
+        }
+        if reset_watch || retrying {
             self.watch = Watch::default();
             self.watch_tick();
-            if retrying {
-                self.notify("设置已保存");
-            }
+        }
+        match saved {
+            Err(e) => self.notify(e),
+            Ok(()) if retrying => self.notify("设置已保存"),
+            _ => {}
         }
     }
     fn escape(&mut self, ctx: &Context) {
@@ -692,39 +760,33 @@ impl App {
             self.last_poll = Instant::now();
             self.watch_tick();
         }
-        let searching = self.view.search_results(&self.path);
-        if !(periodic || searching)
-            || !self.show
-            || self.transfer.is_some()
-            || matches!(self.view, View::None | View::Calendar)
-            || self.files.active()
-        {
+        if self.transfer.is_some() || self.files.active() {
             return;
         }
-        if self.folder().is_some() {
+        let active = self.show && !matches!(self.view, View::None | View::Calendar);
+        let folder = self.folder().is_some();
+        if active && folder && periodic {
             self.refresh();
-            return;
         }
+        let listing = active && !folder;
+        let searching = listing && self.view == View::Search;
         if let Some(stats) = self.metadata.poll() {
             let updated = update_metadata(&mut self.library.items, &stats);
-            let results_updated = self.search.refresh_cached(&stats);
-            if updated || results_updated {
+            let results_updated = searching && self.search.refresh_cached(&stats);
+            if listing && (updated || results_updated) {
                 self.refresh();
             }
         }
-        if !searching {
-            self.metadata
-                .start(&self.files.visible_paths, &self.library.items);
-        } else if self.metadata.pending.is_none() {
-            if periodic {
-                let mut paths = self.search.pending().to_vec();
-                paths.extend(self.files.visible_paths.iter().cloned());
-                paths.extend(self.search.retry_paths());
-                self.metadata.start(&paths, &self.items);
-            } else if !self.search.pending().is_empty() {
-                self.metadata.start(self.search.pending(), &[]);
-            }
-        }
+        self.metadata.schedule(
+            &self.library.items,
+            if listing {
+                &self.files.visible_paths
+            } else {
+                &[]
+            },
+            searching.then_some((&mut self.search, self.items.as_slice())),
+            periodic && listing,
+        );
     }
     fn handle_drop(&mut self, ctx: &Context, panel: bool) {
         let drops = ctx.input(|i| {
@@ -1320,20 +1382,136 @@ impl eframe::App for App {
 mod tests {
     use super::*;
 
+    fn finish_batch(work: &mut MetadataRefresh) -> FileStats {
+        let start = Instant::now();
+        loop {
+            if let Some(stats) = work.poll() {
+                return stats;
+            }
+            assert!(work.pending.is_some() && start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn loading_and_switching_use_saved_rows_until_the_background_reply() {
+        library::tests::fixture(|base| {
+            let cfg = base.join("config");
+            let root = base.join("first");
+            fs::create_dir(&root).unwrap();
+            let path = root.join("report.pdf");
+            fs::write(&path, b"old").unwrap();
+            let mut lib = Library::load(&cfg, &root);
+            let mut item = Item::from_path(&path);
+            item.tag = "keep".into();
+            item.restore_id = Some((7, [9; 16]));
+            lib.items.push(item);
+            lib.save().unwrap();
+
+            fs::write(&path, b"changed").unwrap();
+            let mut lib = Library::load(&cfg, &root);
+            assert_eq!(lib.items[0].size, 3);
+            lib.change_root(&base.join("second")).unwrap();
+            fs::write(&path, b"new content").unwrap();
+            lib.change_root(&root).unwrap();
+            assert_eq!(lib.items[0].size, 3);
+
+            let mut work = MetadataRefresh::default();
+            work.restart(&lib.items);
+            work.schedule(&lib.items, &[], None, false);
+            assert!(update_metadata(&mut lib.items, &finish_batch(&mut work)));
+            assert_eq!(lib.items[0].size, 11);
+            assert_eq!(lib.items[0].tag, "keep");
+            assert_eq!(lib.items[0].restore_id, Some((7, [9; 16])));
+        });
+    }
+
+    #[test]
+    fn manual_refresh_discards_an_inflight_reply_and_visits_each_row_in_batches() {
+        library::tests::fixture(|dir| {
+            let items: Vec<_> = (0..129)
+                .map(|i| Item {
+                    path: dir.join(format!("item-{i}")),
+                    ..Item::default()
+                })
+                .collect();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut work = MetadataRefresh {
+                pending: Some(rx),
+                ..Default::default()
+            };
+            work.restart(&[]);
+            work.restart(&items);
+            work.schedule(&items, &[], None, false);
+            assert_eq!(work.cursor, 0);
+            tx.send([(items[0].path.clone(), dir.metadata())].into())
+                .unwrap();
+            assert!(work.poll().is_none());
+            assert!(work.pending.is_none());
+
+            let mut checked = std::collections::HashSet::new();
+            for n in [64, 64, 1] {
+                work.schedule(&items, &[], None, false);
+                let stats = finish_batch(&mut work);
+                assert_eq!(stats.len(), n);
+                assert!(stats.into_keys().all(|path| checked.insert(path)));
+            }
+            assert_eq!(checked.len(), items.len());
+            work.schedule(&items, &[], None, false);
+            assert!(work.pending.is_none());
+        });
+    }
+
+    #[test]
+    fn filtered_out_library_rows_are_rechecked_even_with_zero_search_results() {
+        library::tests::fixture(|dir| {
+            let path = dir.join("report.pdf");
+            fs::write(&path, b"ok").unwrap();
+            let mut library = [Item::from_path(&path)];
+            let mut search = search::Search::new(dir);
+            let mut work = MetadataRefresh::default();
+            let mut rows = search.results(&library, "report", "文档");
+            for step in 0..4 {
+                match step {
+                    1 => {
+                        fs::rename(&path, dir.join("saved")).unwrap();
+                        fs::create_dir(&path).unwrap();
+                    }
+                    2 => {
+                        fs::rename(&path, dir.join("folder")).unwrap();
+                        fs::rename(dir.join("saved"), &path).unwrap();
+                        assert!(rows.is_empty() && search.pending().is_empty());
+                        assert!(search.retry_paths().is_empty());
+                    }
+                    _ => {}
+                }
+                work.schedule(
+                    &library,
+                    &[],
+                    Some((&mut search, &rows)),
+                    matches!(step, 1 | 2),
+                );
+                let stats = finish_batch(&mut work);
+                update_metadata(&mut library, &stats);
+                search.refresh_cached(&stats);
+                rows = search.results(&library, "report", "文档");
+                assert_eq!(rows.len(), usize::from(matches!(step, 0 | 3)));
+            }
+            search.leave_results();
+            assert!(search.results(&library, "report", "文档").is_empty());
+            assert_eq!(search.pending(), &[path]);
+        });
+    }
+
     #[test]
     fn background_metadata_can_validate_candidates_without_any_visible_rows() {
         library::tests::fixture(|dir| {
             let candidate = dir.join("first.txt");
             let mut work = MetadataRefresh::default();
-            work.start(&[], &[]);
+            work.schedule(&[], &[], None, true);
             assert!(work.pending.is_none());
-            work.start(std::slice::from_ref(&candidate), &[]);
-            let stats = work
-                .pending
-                .take()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap();
+            work.schedule(&[], std::slice::from_ref(&candidate), None, true);
+            let stats = finish_batch(&mut work);
             assert_eq!(
                 stats[&candidate].as_ref().unwrap_err().kind(),
                 std::io::ErrorKind::NotFound
@@ -1355,27 +1533,17 @@ mod tests {
                 fs::write(&path, b"updated").unwrap();
                 items[n - 1].tag = "keep".into();
                 let mut work = MetadataRefresh::default();
-                work.start(std::slice::from_ref(&path), &items);
-                work.start(&[], &items);
+                work.schedule(&items, std::slice::from_ref(&path), None, true);
+                work.schedule(&items, &[], None, true);
                 assert_eq!(work.cursor, 64);
-                let stats = work
-                    .pending
-                    .take()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
-                    .unwrap();
+                let stats = finish_batch(&mut work);
                 assert_eq!(stats.len(), 65);
                 assert!(update_metadata(&mut items, &stats));
                 assert_eq!(items[n - 1].size, 7);
                 assert_eq!(items[n - 1].tag, "keep");
                 assert!(!update_metadata(&mut items, &stats));
-                work.start(&[], &items);
-                let next = work
-                    .pending
-                    .take()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
-                    .unwrap();
+                work.schedule(&items, &[], None, true);
+                let next = finish_batch(&mut work);
                 assert!(next.contains_key(&items[64].path));
             }
         });
