@@ -1054,17 +1054,21 @@ impl App {
             }
         } else {
             let title = self.title();
-            let status = if !self.search.pending().is_empty() {
-                "正在核对搜索结果…".into()
+            let progress = if !self.search.pending().is_empty() {
+                Some("正在核对搜索结果…".to_owned())
             } else if self.search.busy() {
-                t("searchIndexing")
+                Some(t("searchIndexing"))
             } else {
+                None
+            };
+            let loading = progress.is_some();
+            let status = progress.unwrap_or_else(|| {
                 let mut label = t("searchIndexed").replace("{n}", &self.search.len().to_string());
                 if self.search.truncated {
                     label.push_str(" · 已达索引上限");
                 }
                 label
-            };
+            });
             let results = self.view.search_results(&self.path);
             let linked = matches!(self.view, View::Map(_)) || self.view == View::Search && !results;
             let folder_target = self.drop_folder.clone().or_else(|| {
@@ -1081,7 +1085,7 @@ impl App {
                 pointer,
             );
             self.files
-                .configure(linked, self.prefs.subfolders, &self.query, &status);
+                .configure(linked, self.prefs.subfolders, &self.query, &status, loading);
             if let Some(act) = self.files.ui(
                 ui,
                 r,

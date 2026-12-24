@@ -170,6 +170,7 @@ pub struct Files {
     subfolders: bool,
     query: String,
     status: String,
+    search_loading: bool,
     selected: HashSet<PathBuf>,
     selected_groups: HashMap<PathBuf, Vec<PathBuf>>,
     anchor: Option<PathBuf>,
@@ -593,6 +594,7 @@ fn thumbnail(p: &Painter, r: Rect, item: &Item, data: Option<&Content>, large: b
         return;
     }
     let e = label(item);
+    let media = crate::preview::media_kind(&e);
     if let Some(Content::Sheet(rows)) = data {
         let bounds = Rect::from_center_size(mid, r.size() * vec2(0.84, 0.82));
         p.rect_filled(bounds, 5, gray(239));
@@ -671,10 +673,7 @@ fn thumbnail(p: &Painter, r: Rect, item: &Item, data: Option<&Content>, large: b
             p.with_clip_rect(inner)
                 .galley(inner.min + vec2(0., 16.), g, gray(34));
         }
-    } else if matches!(
-        e.as_str(),
-        "MP3" | "WAV" | "FLAC" | "AAC" | "OGG" | "M4A" | "WMA"
-    ) {
+    } else if media == Some(crate::preview::MediaKind::Audio) {
         let k = if tiny { 0.52 } else { 1. };
         p.circle(mid, 28. * k, gray(41), Stroke::new(1_f32, gray(74)));
         p.circle_filled(mid, 21. * k, gray(30));
@@ -701,7 +700,7 @@ fn thumbnail(p: &Painter, r: Rect, item: &Item, data: Option<&Content>, large: b
             Stroke::new(1.6_f32, gray(157)),
             StrokeKind::Middle,
         );
-        if matches!(e.as_str(), "MP4" | "MOV" | "AVI" | "MKV" | "WEBM") {
+        if media == Some(crate::preview::MediaKind::Video) {
             p.add(Shape::convex_polygon(
                 vec![a + vec2(-2., -3.), a + vec2(4., 0.), a + vec2(-2., 3.)],
                 gray(160),
@@ -749,7 +748,15 @@ impl Files {
         FILTERS[self.filter]
     }
 
-    pub fn configure(&mut self, linked: bool, subfolders: bool, query: &str, index_status: &str) {
+    pub fn configure(
+        &mut self,
+        linked: bool,
+        subfolders: bool,
+        query: &str,
+        index_status: &str,
+        search_loading: bool,
+    ) {
+        self.search_loading = search_loading;
         self.linked = linked;
         self.subfolders = subfolders;
         query.clone_into(&mut self.query);
@@ -1233,7 +1240,14 @@ impl Files {
                 ));
             }
             if hit.clicked() {
-                let start = || Playback::start(ui.ctx(), item.path.clone(), kind);
+                let start = || {
+                    Playback::start(
+                        ui.ctx(),
+                        item.path.clone(),
+                        kind,
+                        crate::preview::media::VideoView::Card,
+                    )
+                };
                 if !same {
                     self.inline = Some((item.path.clone(), start()));
                 }
@@ -1788,7 +1802,11 @@ impl Files {
                 center(
                     p,
                     pos2(x, body.top() + 58.),
-                    tr("未找到匹配的文件，可试试空格分词（如：2026 pdf）或点击「刷新索引」"),
+                    if self.search_loading {
+                        self.status.clone()
+                    } else {
+                        crate::skin::t("searchEmpty")
+                    },
                     12.,
                     gray(138),
                     false,
@@ -2616,7 +2634,14 @@ impl Files {
                 if !file.is_dir {
                     if let Some(kind) = crate::preview::media_kind(&ext(&file.path)) {
                         use crate::preview::media::Playback;
-                        let start = || Playback::start(ui.ctx(), file.path.clone(), kind);
+                        let start = || {
+                            Playback::start(
+                                ui.ctx(),
+                                file.path.clone(),
+                                kind,
+                                crate::preview::media::VideoView::QuickLook,
+                            )
+                        };
                         let media = look.media.get_or_insert_with(start);
                         media.poll(ui.ctx());
                         let video_box = rect(
@@ -2986,6 +3011,70 @@ mod tests {
     }
 
     #[test]
+    fn empty_search_only_reports_no_matches_when_checks_finish() {
+        let mut files = Files::default();
+        let ctx = panel_context();
+        let bounds = rect(0., 0., 960., 640.);
+        let empty = crate::skin::t("searchEmpty");
+        for (status, loading) in [("Indexing", true), ("Checking", true), ("Done", false)] {
+            files.configure(false, false, "report", status, loading);
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        files.ui(ui, bounds, "test", &[], &Library::default(), true, false);
+                    });
+                },
+            );
+            let labels: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels.contains(&empty.as_str()), !loading, "{labels:?}");
+            if loading {
+                assert!(
+                    labels.iter().filter(|&&s| s == status).count() >= 2,
+                    "{labels:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_media_icons_draw_a_triangle_for_every_video_suffix() {
+        let ctx = panel_context();
+        for suffix in crate::library::VIDEOS
+            .split_ascii_whitespace()
+            .chain(["FLV", "m4V", "WMV", "mp3", "txt", "mp4x"])
+        {
+            let item = Item {
+                path: format!("sample.{suffix}").into(),
+                ..Item::default()
+            };
+            let out = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    thumbnail(ui.painter(), rect(0., 0., 100., 100.), &item, None, false);
+                });
+            });
+            let triangle = out.shapes.iter().any(
+                |s| matches!(&s.shape,Shape::Path(path) if path.closed && path.points.len()==3),
+            );
+            assert_eq!(
+                triangle,
+                !matches!(suffix, "mp3" | "txt" | "mp4x"),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
     fn only_body_whitespace_and_folder_cards_accept_mapped_drops() {
         let bounds = rect(0., 0., 960., 640.);
         let mapped = PathBuf::from("mapped");
@@ -3158,7 +3247,7 @@ mod tests {
             ..Item::default()
         };
         let mut path = Vec::new();
-        files.configure(false, true, "match", "");
+        files.configure(false, true, "match", "", false);
         for _ in 0..2 {
             let results = view.search_results(&path);
             assert!(results);
@@ -3169,7 +3258,7 @@ mod tests {
             path.push(root.path.clone());
             let results = view.search_results(&path);
             assert!(!results);
-            files.configure(true, true, "match", "");
+            files.configure(true, true, "match", "", false);
             // Opening a directory must not automatically select its first entry
             // as if it were a global search match.
             assert!(panel_input(
@@ -3183,7 +3272,7 @@ mod tests {
             )
             .is_none());
             path.pop();
-            files.configure(false, true, "match", "");
+            files.configure(false, true, "match", "", false);
             assert_eq!(files.query, "match");
             assert_eq!(files.search_filter(), "文件夹");
         }
@@ -3381,7 +3470,7 @@ mod tests {
         });
         for key in [Key::Enter, Key::Delete, Key::Space] {
             let mut files = Files::default();
-            files.configure(false, false, "query", "");
+            files.configure(false, false, "query", "", false);
             panel_key(&mut files, &[], true, true, Key::F9);
             panel_key(&mut files, &items, true, true, Key::ArrowDown);
             assert!(files.selected.contains(&items[1].path));
@@ -3389,7 +3478,7 @@ mod tests {
                 assert!(panel_key(&mut files, rows, true, true, key).is_none());
                 assert!(files.selected.is_empty() && files.look.is_none());
             }
-            files.configure(false, false, "different", "");
+            files.configure(false, false, "different", "", false);
             panel_key(&mut files, &items, true, true, Key::F9);
             assert_eq!(files.focus_path(), Some(&items[0].path));
             files.selection(1, &items.iter().collect::<Vec<_>>(), Modifiers::SHIFT);

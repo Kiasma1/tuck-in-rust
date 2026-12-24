@@ -791,14 +791,12 @@ pub fn html(path: &Path) -> bool {
     matches!(ext(path).as_str(), "html" | "htm")
 }
 
-#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaKind {
     Video,
     Audio,
 }
 
-#[cfg(windows)]
 pub(crate) fn media_kind(suffix: &str) -> Option<MediaKind> {
     use crate::library::{AUDIO, VIDEOS};
     [(VIDEOS, MediaKind::Video), (AUDIO, MediaKind::Audio)]
@@ -1707,6 +1705,107 @@ pub mod media {
         reset_picture: bool,
         pub image: Option<ColorImage>,
     }
+    #[derive(Clone, Copy)]
+    pub(crate) enum VideoView {
+        Card,
+        QuickLook,
+    }
+
+    impl VideoView {
+        fn convert(
+            self,
+            pixels: &[u8],
+            w: usize,
+            h: usize,
+            pitch: usize,
+            bottom_up: bool,
+        ) -> ColorImage {
+            let step = self.step(w, h);
+            let (a, b) = (w.div_ceil(step), h.div_ceil(step));
+            let mut out = Vec::with_capacity(a * b);
+            for y in (0..h).step_by(step) {
+                let row = (if bottom_up { h - 1 - y } else { y }) * pitch;
+                for x in (0..w).step_by(step) {
+                    let i = row + x * 4;
+                    out.push(egui::Color32::from_rgb(
+                        pixels[i + 2],
+                        pixels[i + 1],
+                        pixels[i],
+                    ));
+                }
+            }
+            ColorImage {
+                size: [a, b],
+                pixels: out,
+            }
+        }
+
+        fn step(self, w: usize, h: usize) -> usize {
+            let edge = w.max(h);
+            match self {
+                // Round up for small surfaces. Keep the original full-preview
+                // sampling policy so 1080p Quick Look still displays every pixel.
+                Self::Card => edge.div_ceil(1000).max(1),
+                Self::QuickLook => (edge / 1000).max(1),
+            }
+        }
+    }
+
+    #[test]
+    fn card_sampling_caps_both_orientations_and_keeps_full_preview_detail() {
+        for edge in 1_usize..=4096 {
+            for (w, h) in [(edge, 1), (1, edge), (edge, edge)] {
+                let step = VideoView::Card.step(w, h);
+                assert!(w.div_ceil(step) <= 1000 && h.div_ceil(step) <= 1000);
+                assert_eq!(step == 1, edge <= 1000);
+                assert_eq!(VideoView::QuickLook.step(w, h), (edge / 1000).max(1));
+            }
+        }
+        assert_eq!(VideoView::Card.step(1920, 1080), 2);
+        assert_eq!(VideoView::QuickLook.step(1920, 1080), 1);
+    }
+
+    #[test]
+    fn sampled_video_handles_padded_bottom_up_frames_with_odd_edges() {
+        let (w, h, pitch) = (1001, 3, 4016);
+        let mut source = vec![0; pitch * h];
+        source[..4].copy_from_slice(&[11, 22, 33, 0]);
+        let last = (h - 1) * pitch + (w - 1) * 4;
+        source[last..last + 4].copy_from_slice(&[44, 55, 66, 0]);
+        let frame = VideoView::Card.convert(&source, w, h, pitch, true);
+        assert_eq!(frame.size, [501, 2]);
+        assert_eq!(frame[(0, 1)].to_array(), [33, 22, 11, 255]);
+        assert_eq!(frame[(500, 0)].to_array(), [66, 55, 44, 255]);
+    }
+
+    #[test]
+    #[ignore = "synthetic 1080p RGB32 frame conversion benchmark"]
+    fn bench_video_frame() {
+        use std::hint::black_box;
+        let (w, h) = (1920, 1080);
+        let bytes: Vec<_> = (0..w * h * 4).map(|i| i as u8).collect();
+        let mut full = Vec::new();
+        let mut card = Vec::new();
+        for i in 0..32 {
+            for view in [VideoView::QuickLook, VideoView::Card] {
+                let start = std::time::Instant::now();
+                let frame = black_box(view.convert(black_box(&bytes), w, h, w * 4, false));
+                let time = start.elapsed().as_nanos();
+                let (size, values) = match view {
+                    VideoView::Card => ([960, 540], &mut card),
+                    VideoView::QuickLook => ([1920, 1080], &mut full),
+                };
+                assert_eq!(frame.size, size);
+                if i > 0 {
+                    values.push(time);
+                }
+            }
+        }
+        full.sort_unstable();
+        card.sort_unstable();
+        println!("video 1080p: full_ns={} card_ns={}", full[15], card[15]);
+    }
+
     pub struct Playback {
         cmd: Arc<Commands>,
         frames: Receiver<FrameData>,
@@ -1714,7 +1813,7 @@ pub mod media {
         pub picture: Option<TextureHandle>,
     }
     impl Playback {
-        pub fn start(ctx: &Context, path: PathBuf, kind: MediaKind) -> Self {
+        pub fn start(ctx: &Context, path: PathBuf, kind: MediaKind, view: VideoView) -> Self {
             let video = kind == MediaKind::Video;
             let cmd = Arc::new(Commands::default());
             let rx = Arc::downgrade(&cmd);
@@ -1723,7 +1822,7 @@ pub mod media {
             std::thread::spawn(move || unsafe {
                 if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
                     if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() {
-                        let _ = play(&ctx, &path, video, rx, &tx);
+                        let _ = play(&ctx, &path, video, view, rx, &tx);
                         let _ = MFShutdown();
                     }
                     CoUninitialize();
@@ -1814,6 +1913,7 @@ pub mod media {
         ctx: &Context,
         path: &Path,
         video: bool,
+        view: VideoView,
         rx: std::sync::Weak<Commands>,
         out: &SyncSender<FrameData>,
     ) -> windows::core::Result<()> {
@@ -1863,7 +1963,9 @@ pub mod media {
             let playing = session.PlaybackState()? == MediaPlaybackState::Playing;
             let position = session.Position()?.Duration;
             let previous_issue = video_issue;
-            let image = video_frame(&mut stream, &mut video_issue, seek, |v| v.frame(position));
+            let image = video_frame(&mut stream, &mut video_issue, seek, |v| {
+                v.frame(position, view)
+            });
             let next = (position / 300_000) * 2 + playing as i64;
             if duration == 0 {
                 idle += 1;
@@ -1938,7 +2040,7 @@ pub mod media {
                 Ok(())
             }
         }
-        fn frame(&mut self, t: i64) -> Result<Option<ColorImage>, VideoIssue> {
+        fn frame(&mut self, t: i64, view: VideoView) -> Result<Option<ColorImage>, VideoIssue> {
             if self.done || t <= self.last {
                 return Ok(None);
             }
@@ -1993,26 +2095,10 @@ pub mod media {
                         return Err(VideoIssue::Decode);
                     }
                     let pixels = std::slice::from_raw_parts(src, len as usize);
-                    let step = (w.max(h) / 1000).max(1);
-                    let (a, b) = (w.div_ceil(step), h.div_ceil(step));
-                    let mut out = Vec::with_capacity(a * b);
-                    for y in (0..h).step_by(step) {
-                        let row = (if stride < 0 { h - 1 - y } else { y }) * pitch;
-                        for x in (0..w).step_by(step) {
-                            let i = row + x * 4;
-                            out.push(egui::Color32::from_rgb(
-                                pixels[i + 2],
-                                pixels[i + 1],
-                                pixels[i],
-                            ));
-                        }
-                    }
+                    let frame = view.convert(pixels, w, h, pitch, stride < 0);
                     let _ = buf.Unlock();
                     self.decoded_any = true;
-                    return Ok(Some(ColorImage {
-                        size: [a, b],
-                        pixels: out,
-                    }));
+                    return Ok(Some(frame));
                 }
             }
             Ok(None)
