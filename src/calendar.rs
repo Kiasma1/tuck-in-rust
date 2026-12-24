@@ -10,7 +10,6 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
-    fs,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -154,6 +153,7 @@ fn month_grid(first: NaiveDate) -> Vec<Day> {
 
 pub struct Calendar {
     file: PathBuf,
+    snapshot: crate::library::JsonSnapshot,
     todos: Vec<Todo>,
     view: NaiveDate,
     selected: Day,
@@ -175,20 +175,18 @@ impl Calendar {
         let today = Local::now().date_naive();
         let view = today.with_day(1).unwrap();
         let mut error = String::new();
-        let todos = match fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                error = format!("日历数据读取失败，已保留原文件：{e}");
-                Vec::new()
-            }),
+        let (todos, snapshot) = match crate::library::JsonSnapshot::load(&file) {
+            Ok(loaded) => loaded,
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    error = format!("日历读取失败：{e}");
+                    error = format!("日历数据读取失败，已保留原文件：{e}");
                 }
-                Vec::new()
+                Default::default()
             }
         };
         Self {
             file,
+            snapshot,
             todos,
             view,
             selected: Day::new(today),
@@ -215,12 +213,12 @@ impl Calendar {
         if self.read_only || self.demo_mode {
             return self.demo_mode;
         }
-        self.error = crate::library::atomic_write(&self.file, |out| {
-            Ok(serde_json::to_writer_pretty(out, &self.todos)?)
-        })
-        .err()
-        .map(|e| format!("日历未保存：{e}"))
-        .unwrap_or_default();
+        self.error = serde_json::to_vec_pretty(&self.todos)
+            .map_err(std::io::Error::from)
+            .and_then(|json| self.snapshot.save(&self.file, json))
+            .err()
+            .map(|e| format!("日历未保存：{e}"))
+            .unwrap_or_default();
         self.error.is_empty()
     }
 
@@ -1271,6 +1269,32 @@ fn chime() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn stale_calendar_preserves_restored_todos_and_unsaved_draft() {
+        crate::library::tests::fixture(|dir| {
+            let mut cal = Calendar::load(dir);
+            cal.draft = "first".into();
+            cal.add_draft("10:00".into());
+            let mut restored = Calendar::load(dir);
+            restored.draft = "second".into();
+            restored.add_draft("11:00".into());
+            let original = fs::read(&cal.file).unwrap();
+            cal.draft = "third".into();
+            cal.add_draft("12:00".into());
+            assert_eq!(cal.draft, "third");
+            assert_eq!(cal.todos.len(), 1);
+            assert!(cal.error.contains("外部修改"));
+            assert_eq!(fs::read(&cal.file).unwrap(), original);
+            let mut restart = Calendar::load(dir);
+            assert_eq!(restart.todos[1].text, "second");
+            restart.draft = cal.draft;
+            restart.add_draft("12:00".into());
+            assert_eq!(Calendar::load(dir).todos.len(), 3);
+        });
+    }
+
     #[test]
     fn handles_grid_and_keyboard_entry_without_live_user_data() {
         crate::library::tests::fixture(|dir| {

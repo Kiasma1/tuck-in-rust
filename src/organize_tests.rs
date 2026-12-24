@@ -117,6 +117,32 @@ fn desktop_skips_inactive_vaults_and_rechecks_previously_selected_folders() {
 }
 
 #[test]
+fn unknown_public_root_requires_a_new_explicit_selection() {
+    fixture(|base| {
+        let (mut batch, mut lib, personal, shared) = sample(base);
+        let first = personal.join("private.txt");
+        fs::write(&first, b"private").unwrap();
+        let mut stale = batch.sources.scan(&lib);
+        assert!(stale[0].selected());
+        batch.sources.dirs[1] = None;
+        run(&batch, &mut lib, &mut stale);
+        assert!(matches!(stale[0].outcome, Outcome::Failed(_)));
+        assert!(first.is_file());
+        let redirected = shared.join("redirected");
+        fs::create_dir(&redirected).unwrap();
+        let path = redirected.join("shared.txt");
+        fs::write(&path, b"shared").unwrap();
+        batch.sources.dirs[0] = Some(redirected);
+        for public in [None, Some(base.join("unavailable"))] {
+            batch.sources.dirs[1] = public;
+            let rows = batch.sources.scan(&lib);
+            let row = rows.iter().find(|r| r.entry.path == path).unwrap();
+            assert!(row.shared && row.selectable() && !row.selected());
+        }
+    });
+}
+
+#[test]
 fn public_shortcuts_require_explicit_selection_even_if_queued() {
     fixture(|base| {
         let (batch, mut lib, _, shared) = sample(base);

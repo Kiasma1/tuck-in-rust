@@ -827,15 +827,11 @@ impl App {
             View::Tag(i) => self.library.tags.get(i).map(|tag| tag.name.clone()),
             _ => None,
         };
-        let drops = match organize::Operation::top_level(drops) {
-            Ok(paths) => paths,
-            Err(e) => {
-                self.notify(e);
-                return;
-            }
-        };
         if self.prefs.copy {
-            self.collect_paths(drops, target);
+            match organize::Operation::top_level(drops) {
+                Ok(paths) => self.collect_paths(paths, target),
+                Err(e) => self.notify(e),
+            }
             return;
         }
         let msg = format!(

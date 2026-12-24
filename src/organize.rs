@@ -60,6 +60,13 @@ pub(crate) struct FileIdentity {
 }
 
 impl FileIdentity {
+    pub(crate) fn directory_id(path: &Path) -> Result<library::FileId, String> {
+        Self::read(path)
+            .filter(|item| item.stamp.directory)
+            .map(|item| item.id)
+            .ok_or_else(|| format!("无法核对目标目录，请重新选择 · {}", path.display()))
+    }
+
     pub(crate) fn read(path: &Path) -> Option<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
@@ -111,29 +118,36 @@ struct Sources {
     exe: Option<PathBuf>,
     skip: bool,
 }
-fn path_key(p: &Path) -> PathBuf {
-    PathBuf::from(p.to_string_lossy().to_lowercase())
-}
 impl Sources {
     fn scan(&self, lib: &Library) -> Vec<Row> {
         let mut rows = Vec::new();
         let actual = self.dirs.each_ref().map(|p| {
             p.as_ref()
-                .map(|p| path_key(&fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
+                .and_then(|p| fs::canonicalize(p).ok())
+                .map(|p| library::path_key(&p))
         });
+        // An unresolved shared root cannot prove that a redirected personal
+        // desktop is private. Apply the public consent rule until verified.
         let personal_is_shared = actual[0]
             .as_ref()
             .zip(actual[1].as_ref())
-            .is_some_and(|(personal, public)| personal.starts_with(public));
+            .is_none_or(|(personal, public)| personal.starts_with(public));
         for (i, dir) in self.dirs.iter().enumerate() {
             // A redirected personal desktop inside the shared tree also needs consent.
-            let shared = i == 1 || personal_is_shared;
+            let shared = i == 1 || dir.is_some() && personal_is_shared;
             if i == 0 && actual[0].is_some() && actual[0] == actual[1] {
                 continue;
             }
             let entries = dir
                 .as_ref()
-                .ok_or_else(|| "无法定位桌面目录".to_owned())
+                .ok_or_else(|| {
+                    if i == 1 {
+                        "无法定位公共桌面，请手动核对并勾选项目"
+                    } else {
+                        "无法定位个人桌面"
+                    }
+                    .to_owned()
+                })
                 .and_then(|path| {
                     library::scan_desktop(path, self.skip, lib, &self.data, self.exe.as_deref())
                 });
@@ -155,7 +169,7 @@ impl Sources {
                 if let (Some(parent), Some(other), Some(name)) =
                     (&actual[i], &actual[1 - i], entry.path.file_name())
                 {
-                    if other.starts_with(path_key(&parent.join(name))) {
+                    if other.starts_with(library::path_key(&parent.join(name))) {
                         entry.reason = Some("包含另一处桌面".into());
                         entry.copy_only = false;
                     }

@@ -9,7 +9,10 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::UNIX_EPOCH,
 };
 
@@ -437,6 +440,14 @@ pub(crate) fn atomic_write(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> io::Result<()> {
+    atomic_replace(path, write, || Ok(()))
+}
+
+fn atomic_replace(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+    before_replace: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(dir)?;
@@ -458,12 +469,50 @@ pub(crate) fn atomic_write(
         out.flush()?;
         out.get_ref().sync_all()?;
         drop(out);
+        before_replace()?;
         fs::rename(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
     result
+}
+
+// Keep the exact bytes parsed, including legacy formatting. Clones share
+// immutable bytes but advance independently when their own write succeeds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct JsonSnapshot(Option<Arc<Vec<u8>>>);
+
+impl JsonSnapshot {
+    pub(crate) fn load<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<(T, Self)> {
+        let bytes = fs::read(path)?;
+        let value = serde_json::from_slice(&bytes)?;
+        Ok((value, Self(Some(Arc::new(bytes)))))
+    }
+
+    fn verify(&self, path: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.0.is_none() => return Ok(()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            Ok(meta) if meta.is_file() && !is_link(&meta) => {
+                if let Some(old) = &self.0 {
+                    if meta.len() == old.len() as u64 && fs::read(path)? == **old {
+                        return Ok(());
+                    }
+                }
+            }
+            _ => {}
+        }
+        Err(io::Error::other(
+            "检测到外部修改，已暂停写入并保留磁盘数据。请重启后核对",
+        ))
+    }
+
+    pub(crate) fn save(&mut self, path: &Path, bytes: Vec<u8>) -> io::Result<()> {
+        atomic_replace(path, |out| out.write_all(&bytes), || self.verify(path))?;
+        self.0 = Some(Arc::new(bytes));
+        Ok(())
+    }
 }
 
 pub(crate) fn is_link(meta: &Metadata) -> bool {
@@ -678,7 +727,7 @@ struct Vault {
     origins: HashMap<PathBuf, PathBuf>,
 }
 
-type FileId = (u64, [u8; 16]);
+pub(crate) type FileId = (u64, [u8; 16]);
 
 // Keep the original {tag, copy} layout readable. Relocations have no tag,
 // so an older build cannot mistake an interrupted move for a collection.
@@ -778,6 +827,8 @@ pub struct Library {
     #[serde(skip)]
     config: PathBuf,
     #[serde(skip)]
+    snapshot: JsonSnapshot,
+    #[serde(skip)]
     error: Option<String>,
 }
 
@@ -814,9 +865,10 @@ impl Library {
     pub fn load_in(dir: &Path, default_root: &Path, sandbox: bool) -> Self {
         let config = dir.join("library.json");
         let mut problem = None;
-        match fs::read(&config).and_then(|v| Ok(serde_json::from_slice::<Self>(&v)?)) {
-            Ok(mut library) => {
+        match JsonSnapshot::load::<Self>(&config) {
+            Ok((mut library, snapshot)) => {
                 library.config = config;
+                library.snapshot = snapshot;
                 library.sandbox = sandbox;
                 library.recover_transfer();
                 library.recover_shell();
@@ -829,6 +881,7 @@ impl Library {
         }
         Self {
             config,
+            snapshot: JsonSnapshot::default(),
             root: default_root.into(),
             error: problem,
             tags: PRESETS
@@ -861,12 +914,21 @@ impl Library {
         self.error.as_deref()
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save(&mut self) -> Result<(), String> {
         if let Some(e) = self.load_error() {
             return Err(e.into());
         }
-        atomic_write(&self.config, |out| Ok(serde_json::to_writer(out, self)?))
+        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        self.snapshot
+            .save(&self.config, bytes)
             .map_err(|e| format!("无法保存 {}，{e}", self.config.display()))
+    }
+
+    // An import published `after` before saving preferences. Undo only
+    // our own commit, never a newer backup restored by another process.
+    pub(crate) fn rollback_import(&mut self, after: Self) -> Result<(), String> {
+        self.snapshot = after.snapshot;
+        self.save().inspect_err(|e| self.error = Some(e.clone()))
     }
 
     pub(crate) fn data_root(&self) -> PathBuf {
@@ -1019,7 +1081,7 @@ impl Library {
         Ok(count)
     }
 
-    fn unique(&self, dir: &Path, source: &Path, directory: bool) -> io::Result<PathBuf> {
+    pub(crate) fn unique(&self, dir: &Path, source: &Path, directory: bool) -> io::Result<PathBuf> {
         let name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         let stem = if directory {
             name
@@ -1042,10 +1104,17 @@ impl Library {
             // A temporarily missing directory can still have indexed descendants.
             if !candidate.try_exists()? {
                 let key = path_key(&candidate);
-                if !self.items.iter().any(|item| {
-                    let path = path_key(&item.path);
-                    path == key || directory && path.starts_with(&key)
-                }) {
+                let reserved = self
+                    .items
+                    .iter()
+                    .chain(self.vaults.values().flat_map(|vault| &vault.items))
+                    .map(|item| &item.path)
+                    .chain(self.file_colors.keys())
+                    .any(|path| {
+                        let path = path_key(path);
+                        path == key || directory && path.starts_with(&key)
+                    });
+                if !reserved {
                     return Ok(candidate);
                 }
             }
@@ -1074,7 +1143,12 @@ impl Library {
     #[cfg(test)]
     fn move_to(&mut self, path: &Path, dir: &Path) -> Result<PathBuf, String> {
         let original = FileIdentity::read(path).ok_or("文件不可用")?;
-        Self::fixture_path(self.move_to_checked(path, dir, &original)?)
+        Self::fixture_path(self.move_to_checked(
+            path,
+            dir,
+            &original,
+            FileIdentity::directory_id(dir)?,
+        )?)
     }
 
     #[cfg(test)]
@@ -1182,7 +1256,13 @@ impl Library {
         let dest = self
             .unique(&dir, &src, meta.is_dir())
             .map_err(|e| e.to_string())?;
-        self.run_transfer(src, dest, &original, TransferKind::Collect { tag, copy })
+        self.run_transfer(
+            src,
+            dest,
+            &original,
+            TransferKind::Collect { tag, copy },
+            None,
+        )
     }
 
     fn run_transfer(
@@ -1191,6 +1271,7 @@ impl Library {
         dest: PathBuf,
         original: &FileIdentity,
         kind: TransferKind,
+        destination_id: Option<FileId>,
     ) -> Result<Outcome, String> {
         if let Some(message) = self.load_error() {
             return Err(message.to_owned());
@@ -1219,6 +1300,13 @@ impl Library {
         let plan = self.pending.take().unwrap();
         let result = if FileIdentity::read(&plan.src).as_ref() != Some(original) {
             Err("项目已变化或无法访问，请重新选择".into())
+        } else if destination_id.is_some_and(|id| {
+            plan.dest
+                .parent()
+                .and_then(|dir| FileIdentity::directory_id(dir).ok())
+                != Some(id)
+        }) {
+            Err("目标目录已变化或无法访问，已取消移动".into())
         } else {
             self.files_may_have_changed = true;
             match transfer(&plan.src, &plan.dest, plan.is_copy()) {
@@ -1280,6 +1368,12 @@ impl Library {
             directory,
             ..
         } = plan;
+        // A confirmed move invalidates any other vault's reference to this
+        // old location. Copies leave the source, and its references, intact.
+        if !plan.is_copy() && !self.vaults.is_empty() {
+            let old = path_key(src);
+            self.retain_inactive(|p| !path_key(p).starts_with(&old));
+        }
         self.relocate_file_colors((!plan.is_copy()).then_some(src), dest);
         if *directory || crate::preview::app(src) {
             use crate::files::groups::Change;
@@ -1481,6 +1575,7 @@ impl Library {
             TransferKind::Relocate {
                 action: Relocation::Restore,
             },
+            None,
         )
     }
 
@@ -1686,8 +1781,12 @@ impl Library {
         src: &Path,
         dir: &Path,
         original: &FileIdentity,
+        destination_id: FileId,
     ) -> Result<Outcome, String> {
         self.check_source(src)?;
+        if FileIdentity::directory_id(dir)? != destination_id {
+            return Err("目标目录已变化，已取消移动".into());
+        }
         let dest = fs::canonicalize(dir).map_err(|e| e.to_string())?;
         let source = fs::canonicalize(src).map_err(|e| e.to_string())?;
         if !dir.is_absolute() || !ordinary(dir).is_ok_and(|m| m.is_dir()) || dir.to_str().is_none()
@@ -1719,6 +1818,7 @@ impl Library {
             dst,
             original,
             TransferKind::Relocate { action },
+            Some(destination_id),
         )
     }
 
@@ -1742,6 +1842,13 @@ impl Library {
         });
     }
 
+    fn retain_inactive(&mut self, keep: impl Fn(&Path) -> bool) {
+        for vault in self.vaults.values_mut() {
+            vault.items.retain(|i| keep(&i.path));
+            vault.origins.retain(|p, _| keep(p));
+        }
+    }
+
     // A shell drop may be cancelled, copied, moved, or only partially completed.
     #[cfg(test)]
     pub fn reconcile(&mut self, paths: &[PathBuf]) -> Result<usize, String> {
@@ -1758,7 +1865,11 @@ impl Library {
             removed.is_empty() || !path_key(p).ancestors().any(|root| removed.contains(root))
         };
         if !self.shell_pending.is_empty()
-            || self.items.iter().any(|i| !keep(&i.path))
+            || self
+                .items
+                .iter()
+                .chain(self.vaults.values().flat_map(|v| &v.items))
+                .any(|i| !keep(&i.path))
             || self.file_colors.keys().any(|path| !keep(path))
         {
             self.edit(|lib| {
@@ -1768,6 +1879,7 @@ impl Library {
                         .map(|path| crate::files::groups::Change::Remove((**path).clone())),
                 );
                 lib.color_lookup.take();
+                lib.retain_inactive(keep);
                 lib.items.retain(|i| keep(&i.path));
                 lib.origins.retain(|p, _| keep(p));
                 lib.file_colors.retain(|path, _| keep(path));
@@ -1891,6 +2003,76 @@ impl Library {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn stale_library_and_worker_never_overwrite_a_restored_move() {
+        fixture(|base| {
+            let cfg = base.join("cfg");
+            let vault = base.join("vault");
+            let mut lib = Library::load(&cfg, &vault);
+            let a = base.join("first.txt");
+            let b = base.join("second.txt");
+            fs::write(&a, "first").unwrap();
+            fs::write(&b, "second").unwrap();
+            lib.tag_reference(&a, "重要工作").unwrap();
+            let mut worker = lib.clone();
+            let mut restored = Library::load(&cfg, &vault);
+            let dest = restored.collect(&b, None, false, false).unwrap();
+            let original = fs::read(&lib.config).unwrap();
+            assert!(lib
+                .tag_reference(&a, "待处理")
+                .unwrap_err()
+                .contains("外部修改"));
+            assert_eq!(lib.items[0].tag, "重要工作");
+            assert!(worker.collect(&a, None, false, false).is_err());
+            assert!(a.is_file());
+            assert_eq!(fs::read(&lib.config).unwrap(), original);
+            assert_eq!(Library::load(&cfg, &vault).restore(&dest).unwrap(), b);
+        });
+    }
+
+    #[test]
+    fn concurrent_creation_same_size_edit_and_removal_block_writes() {
+        fixture(|base| {
+            let mut lib = Library::load(base, &base.join("vault"));
+            let mut other = lib.clone();
+            other.save().unwrap();
+            assert!(lib.save().is_err());
+            let mut stale = other.clone();
+            other.mappings.push(base.join("left"));
+            other.save().unwrap();
+            assert!(stale.save().is_err());
+            stale = other.clone();
+            other.mappings[0] = base.join("east");
+            other.save().unwrap();
+            assert!(stale.save().is_err());
+            let mut active = Library::load(base, &lib.root);
+            assert_eq!(active.mappings, other.mappings);
+            fs::remove_file(&active.config).unwrap();
+            assert!(active.save().is_err());
+            assert!(!active.config.exists());
+        });
+    }
+
+    #[test]
+    fn import_rollback_only_replaces_its_own_change() {
+        fixture(|base| {
+            let mut lib = Library::load(base, &base.join("vault"));
+            lib.save().unwrap();
+            for conflict in [false, true] {
+                let mut after = lib.clone();
+                after.add_mapping(base.join("imported")).unwrap();
+                if conflict {
+                    let mut other = Library::load(base, &lib.root);
+                    other.add_mapping(base.join("restored")).unwrap();
+                }
+                assert_eq!(lib.rollback_import(after).is_err(), conflict);
+                assert_eq!(lib.load_error().is_some(), conflict);
+                let disk = Library::load(base, &lib.root);
+                assert_eq!(disk.mappings.len(), if conflict { 2 } else { 0 });
+            }
+        });
+    }
 
     /// A newly-created, uniquely named directory containing generated fixtures only.
     pub fn fixture(run: impl FnOnce(&Path)) {
@@ -2171,7 +2353,7 @@ pub(crate) mod tests {
         fixture(|base| {
             let cfg = base.join("cfg");
             let vault = base.join("vault");
-            let lib = Library::load(&cfg, &vault);
+            let mut lib = Library::load(&cfg, &vault);
             lib.save().unwrap();
             // Old local indexes and portable exports had no origin marker.
             let mut legacy = serde_json::to_value(&lib).unwrap();
@@ -2311,6 +2493,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn moved_subtree_never_lends_inactive_tags_to_replacements() {
+        fixture(|dir| {
+            let cfg = dir.join("cfg");
+            let a = dir.join("vaultA");
+            let b = dir.join("vaultB");
+            let root = dir.join("mapped");
+            let child = root.join("sub/old.txt");
+            let sibling = dir.join("mapped-other.txt");
+            fs::create_dir_all(child.parent().unwrap()).unwrap();
+            fs::create_dir_all(&a).unwrap();
+            fs::write(&child, "old").unwrap();
+            fs::write(&sibling, "other").unwrap();
+            let mut lib = Library::load(&cfg, &a);
+            lib.tag_references(&[root.clone(), child.clone(), sibling.clone()], "重要工作")
+                .unwrap();
+            lib.change_root(&b).unwrap();
+            lib.collect(&root, None, true, false).unwrap();
+            assert_eq!(lib.vaults[&a].items.len(), 3);
+            let dst = lib.move_to(&root, &b).unwrap();
+            assert_eq!(fs::read(dst.join("sub/old.txt")).unwrap(), b"old");
+            fs::create_dir_all(child.parent().unwrap()).unwrap();
+            fs::write(&child, "new").unwrap();
+            let mut saved = Library::load(&cfg, &b);
+            saved.change_root(&a).unwrap();
+            assert_eq!(saved.items.len(), 1);
+            assert!(saved.has_record(&sibling));
+            assert!(!saved.has_record(&root) && !saved.has_record(&child));
+        });
+    }
+
+    #[test]
     fn rescan_uses_saved_rules_and_preserves_originals_and_other_vaults() {
         fixture(|base| {
             let data = base.join("cfg");
@@ -2376,7 +2589,9 @@ pub(crate) mod tests {
             }
             source.items[0].tag.clear();
             for mask in 0u8..16 {
-                let mut lib = source.clone();
+                let mut lib = Library::load(&base.join("cfg"), &base.join("vault"));
+                lib.tags.clone_from(&source.tags);
+                lib.items.clone_from(&source.items);
                 lib.save().unwrap();
                 let mut plan = lib.scan_tags();
                 assert_eq!(plan.changes.len(), 4);
@@ -3037,15 +3252,13 @@ pub(crate) mod tests {
             }
             lib.tag_references(&paths, "待处理").unwrap();
             for _ in 0..5 {
-                let baseline = lib.clone();
                 let start = std::time::Instant::now();
                 for path in &paths {
                     lib.retag(path, "重要工作").unwrap();
                 }
                 let sequential = start.elapsed();
                 let reference = fs::read(&lib.config).unwrap();
-                lib = baseline;
-                lib.save().unwrap();
+                lib.tag_references(&paths, "待处理").unwrap();
                 let start = std::time::Instant::now();
                 lib.tag_references(&paths, "重要工作").unwrap();
                 let batch = start.elapsed();

@@ -121,6 +121,9 @@ fn copied_name(source: &Path, dest: &Path) -> bool {
 pub(super) struct RecycleDraft {
     pub(super) paths: Vec<PathBuf>,
     original: Vec<FileIdentity>,
+    // Keep explicit children for both checks, but never ask Windows to
+    // process the same subtree twice.
+    covered: Vec<(PathBuf, FileIdentity)>,
 }
 
 impl RecycleDraft {
@@ -131,12 +134,31 @@ impl RecycleDraft {
                 FileIdentity::read(p)
                     .ok_or_else(|| format!("无法确认文件身份，已取消删除 · {}", p.display()))
             })
-            .collect::<Result<_, _>>()?;
-        Ok(Self { paths, original })
+            .collect::<Result<Vec<_>, _>>()?;
+        let roots = organize::Operation::roots(&paths)?;
+        let mut draft = Self {
+            paths: Vec::new(),
+            original: Vec::new(),
+            covered: Vec::new(),
+        };
+        for (i, (path, version)) in paths.into_iter().zip(original).enumerate() {
+            if roots[i] == i {
+                draft.paths.push(path);
+                draft.original.push(version);
+            } else {
+                draft.covered.push((path, version));
+            }
+        }
+        Ok(draft)
     }
 
     fn verify(&self) -> Result<(), String> {
-        for (path, original) in self.paths.iter().zip(&self.original) {
+        for (path, original) in self
+            .paths
+            .iter()
+            .zip(&self.original)
+            .chain(self.covered.iter().map(|(p, version)| (p, version)))
+        {
             if FileIdentity::read(path).as_ref() != Some(original) {
                 return Err(format!(
                     "项目已变化或无法访问，整批删除已取消。请重新选择 · {}",
@@ -153,14 +175,32 @@ impl RecycleDraft {
 pub(super) struct FolderDraft {
     parent: PathBuf,
     canonical_parent: PathBuf,
+    parent_id: library::FileId,
     name: String,
     error: Option<String>,
     focus: bool,
 }
 
-fn create_child_folder(parent: &Path, name: &str) -> Result<(), String> {
+fn create_child_folder(
+    lib: &Library,
+    parent: &Path,
+    parent_id: library::FileId,
+    name: &str,
+) -> Result<(), String> {
     validate_folder_name(name)?;
-    fs::create_dir(parent.join(name)).map_err(|error| {
+    let available = lib
+        .unique(parent, Path::new(name), true)
+        .map_err(|e| e.to_string())?;
+    if available != parent.join(name) {
+        return Err(format!(
+            "名称已被文件或历史记录占用，可用「{}」",
+            leaf(&available)
+        ));
+    }
+    if FileIdentity::directory_id(parent)? != parent_id {
+        return Err("当前目录已变化，请重新打开后再试".into());
+    }
+    fs::create_dir(available).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             "此目录已有同名文件或文件夹".into()
         } else {
@@ -170,21 +210,18 @@ fn create_child_folder(parent: &Path, name: &str) -> Result<(), String> {
 }
 
 impl App {
-    fn folder_parent(&self, parent: &Path) -> Result<PathBuf, String> {
+    fn folder_parent(&self, parent: &Path) -> Result<(PathBuf, library::FileId), String> {
         if !parent.is_absolute() || !self.allowed_path(parent) {
             return Err("当前目录不可用于新建文件夹".into());
         }
-        let meta = fs::symlink_metadata(parent).map_err(|e| format!("无法访问当前目录 · {e}"))?;
-        if !meta.is_dir() || library::is_link(&meta) {
-            return Err("请选择可用的真实目录".into());
-        }
+        let id = FileIdentity::directory_id(parent)?;
         let real = fs::canonicalize(parent).map_err(|e| format!("无法访问当前目录 · {e}"))?;
         if let Ok(config) = fs::canonicalize(&self.dir) {
             if real == config || !self.sandbox && real.starts_with(config) {
                 return Err("不能在应用配置目录中创建文件夹".into());
             }
         }
-        Ok(real)
+        Ok((real, id))
     }
 
     fn begin_new_folder(&mut self) {
@@ -192,10 +229,11 @@ impl App {
             return;
         };
         match self.folder_parent(&parent) {
-            Ok(canonical_parent) => {
+            Ok((canonical_parent, parent_id)) => {
                 self.new_folder = Some(FolderDraft {
                     parent,
                     canonical_parent,
+                    parent_id,
                     name: String::new(),
                     error: None,
                     focus: true,
@@ -269,11 +307,11 @@ impl App {
         }
         if create {
             let result = if self.folder() == Some(&draft.parent) {
-                self.folder_parent(&draft.parent).and_then(|real| {
-                    if real != draft.canonical_parent {
+                self.folder_parent(&draft.parent).and_then(|(real, id)| {
+                    if real != draft.canonical_parent || id != draft.parent_id {
                         return Err("当前目录已发生变化，请重新打开后再试".into());
                     }
-                    create_child_folder(&real, &draft.name)
+                    create_child_folder(&self.library, &real, id, &draft.name)
                 })
             } else {
                 Err("当前目录已发生变化，请重新打开后再试".into())
@@ -412,7 +450,8 @@ impl App {
     }
 
     fn drag_out(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
-        let draft = RecycleDraft::capture(organize::Operation::top_level(paths)?)?;
+        self.check_files(&paths)?;
+        let draft = RecycleDraft::capture(paths)?;
         let before = self
             .prefs
             .watch
@@ -633,13 +672,16 @@ impl App {
             {
                 self.notify("无法访问此文件夹，请重试后再拖入");
             }
-            Move(paths, dir) => self.start_transfer(paths, organize::Operation::Move(dir)),
+            Move(paths, dir) => match organize::Operation::moving(dir) {
+                Ok(op) => self.start_transfer(paths, op),
+                Err(e) => self.notify(e),
+            },
             Recycle(paths) => {
                 if let Err(e) = self.check_files(&paths) {
                     self.notify(e);
                     return;
                 }
-                match organize::Operation::top_level(paths).and_then(RecycleDraft::capture) {
+                match RecycleDraft::capture(paths) {
                     Ok(draft) => self.recycling = Some(draft),
                     Err(e) => self.notify(e),
                 }
@@ -1135,6 +1177,23 @@ mod removal_tests {
     }
 
     #[test]
+    fn implicit_shell_roots_do_not_skip_explicit_child_checks() {
+        library::tests::fixture(|base| {
+            let parent = base.join("project");
+            let file = parent.join("sub/report.txt");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, b"draft").unwrap();
+            let draft = RecycleDraft::capture(vec![file.clone(), parent.clone()]).unwrap();
+            assert_eq!(draft.paths, [parent]);
+            assert_eq!(draft.original.len(), 1);
+            draft.verify().unwrap();
+            fs::write(&file, b"edited after prompt").unwrap();
+            assert!(draft.verify().is_err());
+            assert!(file.exists());
+        });
+    }
+
+    #[test]
     fn replacing_a_file_with_a_folder_cancels_the_entire_batch() {
         library::tests::fixture(|base| {
             let first = base.join("one.txt");
@@ -1183,12 +1242,15 @@ mod folder_tests {
     #[test]
     fn creates_one_child_and_preserves_existing_entries() {
         crate::library::tests::fixture(|dir| {
+            let lib = Library::load(&dir.join("cfg"), &dir.join("vault"));
+            let id = FileIdentity::directory_id(dir).unwrap();
+            let create = |name| create_child_folder(&lib, dir, id, name);
             fs::write(dir.join("已有文件"), b"keep").unwrap();
-            assert!(create_child_folder(dir, "已有文件").is_err());
+            assert!(create("已有文件").is_err());
             assert_eq!(fs::read(dir.join("已有文件")).unwrap(), b"keep");
-            create_child_folder(dir, "照片备份 2026").unwrap();
+            create("照片备份 2026").unwrap();
             assert!(dir.join("照片备份 2026").is_dir());
-            assert!(create_child_folder(dir, "照片备份 2026").is_err());
+            assert!(create("照片备份 2026").is_err());
             for rejected in [
                 "",
                 ".",
@@ -1206,9 +1268,41 @@ mod folder_tests {
                 "x\n",
                 "desktop.ini",
             ] {
-                assert!(create_child_folder(dir, rejected).is_err(), "{rejected}");
+                assert!(create(rejected).is_err(), "{rejected}");
             }
             assert_eq!(dir.read_dir().unwrap().count(), 2);
+        });
+    }
+
+    #[test]
+    fn new_folder_preserves_old_marks_tagged_children_and_parent_identity() {
+        library::tests::fixture(|dir| {
+            let mut lib = Library::load(&dir.join("cfg"), &dir.join("vault"));
+            let root = dir.join("mapped");
+            let project = root.join("Project");
+            fs::create_dir_all(&project).unwrap();
+            let id = FileIdentity::directory_id(&root).unwrap();
+            let child = project.join("file.txt");
+            fs::write(&child, b"keep").unwrap();
+            lib.tag_reference(&child, "重要工作").unwrap();
+            let color = root.join("colored");
+            fs::create_dir(&color).unwrap();
+            lib.set_file_colors(std::slice::from_ref(&color), Some(library::FileColor::Blue))
+                .unwrap();
+            fs::rename(&project, dir.join("old-project")).unwrap();
+            fs::rename(&color, dir.join("old-color")).unwrap();
+            assert!(create_child_folder(&lib, &root, id, "project")
+                .unwrap_err()
+                .contains("project (1)"));
+            assert!(create_child_folder(&lib, &root, id, "colored").is_err());
+            assert!(!color.exists() && !project.exists());
+            lib.change_root(&dir.join("other")).unwrap();
+            assert!(create_child_folder(&lib, &root, id, "Project").is_err());
+            create_child_folder(&lib, &root, id, "project (1)").unwrap();
+            fs::rename(&root, dir.join("old-mapped")).unwrap();
+            fs::create_dir(&root).unwrap();
+            assert!(create_child_folder(&lib, &root, id, "different").is_err());
+            assert_eq!(root.read_dir().unwrap().count(), 0);
         });
     }
 }

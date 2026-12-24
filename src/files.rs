@@ -165,6 +165,7 @@ pub struct Files {
     order: FileOrder,
     filter: usize,
     signature: String,
+    select_first_result: bool,
     linked: bool,
     subfolders: bool,
     query: String,
@@ -1528,12 +1529,14 @@ impl Files {
             self.tags = tags.to_vec();
         }
         let signature = format!(
-            "{}-{search}-{title}-{}",
+            "{}-{search}-{title}-{}-{}",
             self.linked,
+            self.filter,
             if search { self.query.as_str() } else { "" }
         );
         if self.signature != signature {
             self.clear_selection();
+            self.select_first_result = search;
             self.groups.panel = None;
             self.mark = None;
             self.signature = signature;
@@ -1576,6 +1579,7 @@ impl Files {
             self.menu = None;
             self.mark = None;
         }
+        let selected_count = self.selected.len();
         if self.selected.len() == 1 {
             self.selected
                 .retain(|p| sorted.iter().any(|i| i.path == *p));
@@ -1597,8 +1601,15 @@ impl Files {
         {
             self.anchor = self.range_end.take();
         }
-        if search && !sorted.is_empty() && self.selected.is_empty() {
+        // A background refresh can remove the focused row between key-down
+        // and dispatch. Never redirect the action to another file or subset.
+        let lost_selection = search && self.selected.len() != selected_count;
+        if lost_selection {
+            self.clear_selection();
+        }
+        if self.select_first_result && !sorted.is_empty() {
             self.selection(0, &sorted, Modifiers::NONE);
+            self.select_first_result = false;
         }
         let footer = r.bottom() - 33.;
         let body = rect(r.left() + 2., top + 1., r.width() - 4., footer - top - 2.);
@@ -1669,6 +1680,7 @@ impl Files {
         };
         // Raw egui input is shared even when a modal has disabled this panel.
         let enabled = ui.is_enabled()
+            && !lost_selection
             && self.look.is_none()
             && self.menu.is_none()
             && self.groups.panel.is_none();
@@ -3270,6 +3282,32 @@ mod tests {
         assert!(panel_key(&mut files, &items[1..], false, true, Key::Enter).is_none());
         assert!(files.selected.is_empty());
         assert!(files.anchor.is_none());
+    }
+
+    #[test]
+    fn disappearing_search_selection_never_retargets_keys_or_a_partial_batch() {
+        let items = ["first", "next"].map(|name| Item {
+            path: name.into(),
+            ..Item::default()
+        });
+        for key in [Key::Enter, Key::Delete, Key::Space] {
+            let mut files = Files::default();
+            files.configure(false, false, "query", "");
+            panel_key(&mut files, &[], true, true, Key::F9);
+            panel_key(&mut files, &items, true, true, Key::ArrowDown);
+            assert!(files.selected.contains(&items[1].path));
+            for rows in [&items[..1], &[], &items[..]] {
+                assert!(panel_key(&mut files, rows, true, true, key).is_none());
+                assert!(files.selected.is_empty() && files.look.is_none());
+            }
+            files.configure(false, false, "different", "");
+            panel_key(&mut files, &items, true, true, Key::F9);
+            assert_eq!(files.focus_path(), Some(&items[0].path));
+            files.selection(1, &items.iter().collect::<Vec<_>>(), Modifiers::SHIFT);
+            assert_eq!(files.selected.len(), 2);
+            assert!(panel_key(&mut files, &items[..1], true, true, key).is_none());
+            assert!(files.selected.is_empty());
+        }
     }
 
     #[test]

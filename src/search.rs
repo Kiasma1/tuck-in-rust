@@ -1,6 +1,6 @@
 //! Explicitly started local search. Indexing and cache I/O never run on the UI thread.
 use crate::library::{
-    atomic_write, ignored, is_link, Item, APPS, ARCHIVES, AUDIO, DOCS, IMAGES, VIDEOS,
+    atomic_write, ignored, is_link, path_key, Item, APPS, ARCHIVES, AUDIO, DOCS, IMAGES, VIDEOS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -504,6 +504,28 @@ struct LastQuery {
     q: String,
     filter: String,
     items: Vec<Item>,
+    // Only name/path matches that could qualify by switching between a
+    // document and a directory. Store offsets, not 420k allocated paths.
+    excluded: VecDeque<Location>,
+    probing: HashSet<PathBuf>,
+}
+
+impl LastQuery {
+    fn changed_type(&self, path: &Path, is_directory: bool) -> bool {
+        self.probing.contains(path) && is_directory == (self.filter == "文件夹")
+    }
+
+    fn probe_next(&mut self, dirs: &[Arc<Directory>]) -> &HashSet<PathBuf> {
+        let n = self.excluded.len().min(64);
+        self.probing.clear();
+        for &(di, ei) in self.excluded.iter().take(n) {
+            let dir = &dirs[di as usize];
+            self.probing
+                .insert(dir.path.join(&dir.entries[ei as usize].name));
+        }
+        self.excluded.rotate_left(n);
+        &self.probing
+    }
 }
 
 #[derive(PartialEq)]
@@ -685,6 +707,7 @@ impl Search {
     pub(super) fn leave_results(&mut self) {
         self.checked.clear();
         self.pending.clear();
+        self.previous.get_mut().probing.clear();
     }
 
     pub(super) fn pending(&self) -> &[PathBuf] {
@@ -693,8 +716,17 @@ impl Search {
 
     pub(super) fn retry_paths(&mut self) -> Vec<PathBuf> {
         let n = self.retry.len().min(64);
-        let paths = self.retry.iter().take(n).cloned().collect();
+        let mut paths: Vec<_> = self.retry.iter().take(n).cloned().collect();
         self.retry.rotate_left(n);
+        if self.pending.is_empty() {
+            paths.extend(
+                self.previous
+                    .get_mut()
+                    .probe_next(&self.dirs)
+                    .iter()
+                    .cloned(),
+            );
+        }
         paths
     }
 
@@ -706,7 +738,10 @@ impl Search {
                     self.checked.remove(path);
                     rerank |= self.observe(path, Observation::Missing);
                 }
-                Ok(meta) if self.observed(path).is_some() => {
+                Ok(meta)
+                    if self.observed(path).is_some()
+                        || self.previous.get_mut().changed_type(path, meta.is_dir()) =>
+                {
                     rerank |= self.observe(path, Observation::from_meta(meta));
                 }
                 _ => {}
@@ -746,20 +781,22 @@ impl Search {
             .filter(|item| {
                 accepts(item)
                     && self.observed(&item.path) != Some(Observation::Missing)
-                    && seen.insert(item.path.clone())
+                    && seen.insert(path_key(&item.path))
             })
             .take(LIMIT)
             .cloned()
             .collect();
-        if rows.len() < LIMIT {
+        if rows.len() < LIMIT && !q.trim().is_empty() {
             rows.extend(
                 self.query(q, filter)
                     .into_iter()
-                    .filter(|item| seen.insert(item.path.clone()))
+                    .filter(|item| seen.insert(path_key(&item.path)))
                     .take(LIMIT - rows.len()),
             );
+        } else {
+            self.previous.take();
         }
-        self.checked.retain(|path| seen.contains(path));
+        self.checked.retain(|path| seen.contains(&path_key(path)));
         self.pending.clear();
         rows.retain(|item| {
             if self.checked.contains(&item.path) {
@@ -769,6 +806,13 @@ impl Search {
                 false
             }
         });
+        // Seed the first type check without waiting for the periodic tick.
+        // Further batches rotate with existing retries, even for zero results.
+        let query = self.previous.get_mut();
+        if query.probing.is_empty() && !query.excluded.is_empty() {
+            self.pending
+                .extend(query.probe_next(&self.dirs).iter().cloned());
+        }
         rows
     }
 
@@ -782,11 +826,13 @@ impl Search {
         }
         let terms = Terms::new(q, filter);
         let mut best = BinaryHeap::with_capacity(LIMIT + 1);
-        let consider = |best: &mut BinaryHeap<_>,
-                        di: usize,
-                        ei: usize,
-                        penalty: i32,
-                        changes: Option<&Changes>| {
+        let mut excluded = VecDeque::new();
+        let typed = !matches!(filter, "" | "全部" | "all");
+        let mut consider = |best: &mut BinaryHeap<_>,
+                            di: usize,
+                            ei: usize,
+                            penalty: i32,
+                            changes: Option<&Changes>| {
             let dir = &self.dirs[di];
             let e = &dir.entries[ei];
             let (folder, category) = match changes.and_then(|c| c.get(OsStr::new(&e.name))) {
@@ -795,6 +841,13 @@ impl Search {
                 None => (e.folder, e.kind),
             };
             if !terms.accepts(&e.key, &dir.key, category) {
+                if typed
+                    && filter != category
+                    && (filter == "文件夹" || folder)
+                    && terms.accepts(&e.key, &dir.key, kind(&e.key, !folder))
+                {
+                    excluded.push_back((di as u32, ei as u32));
+                }
                 return;
             }
             let score = terms.score(&e.key, penalty, folder);
@@ -862,6 +915,8 @@ impl Search {
             q: q.into(),
             filter: filter.into(),
             items: items.clone(),
+            excluded,
+            probing: HashSet::new(),
         };
         items
     }
@@ -1036,6 +1091,90 @@ mod tests {
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].tag, "keep");
             assert_eq!(hits[0].size, 4);
+        });
+    }
+
+    #[test]
+    fn type_only_query_finds_a_replacement_without_first_searching_all() {
+        crate::library::tests::fixture(|base| {
+            for folder in [true, false] {
+                let root = base.join(folder.to_string());
+                fs::create_dir(&root).unwrap();
+                let path = root.join("report.pdf");
+                let make = |directory: bool| {
+                    if directory {
+                        fs::create_dir(&path).unwrap();
+                    } else {
+                        fs::write(&path, b"old").unwrap();
+                    }
+                };
+                make(!folder);
+                let mut search = Search::new(base);
+                search.start(vec![root], vec![]);
+                finish(&mut search);
+                fs::rename(&path, base.join(format!("old-{folder}"))).unwrap();
+                make(folder);
+                let filter = if folder { "文件夹" } else { "文档" };
+                assert!(search.results(&[], "report", filter).is_empty());
+                assert_eq!(search.pending(), std::slice::from_ref(&path));
+                assert!(search.refresh_cached(&[(path.clone(), path.metadata())].into()));
+                let hits = search.results(&[], "report", filter);
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].is_dir, folder);
+                assert!(search.pending().is_empty() && !search.busy());
+            }
+        });
+    }
+
+    #[test]
+    fn excluded_names_rotate_in_bounded_batches_and_stop_on_a_new_query() {
+        crate::library::tests::fixture(|base| {
+            let root = base.join("root");
+            fs::create_dir(&root).unwrap();
+            for i in 0..100 {
+                fs::write(root.join(format!("report-{i}.pdf")), b"x").unwrap();
+            }
+            let mut search = Search::new(base);
+            search.start(vec![root], vec![]);
+            finish(&mut search);
+            assert!(search.results(&[], "report", "文件夹").is_empty());
+            assert_eq!(search.pending().len(), 64);
+            let mut checked: HashSet<_> = search.pending().iter().cloned().collect();
+            let stats = checked.iter().map(|p| (p.clone(), p.metadata())).collect();
+            assert!(search.refresh_cached(&stats));
+            assert!(search.results(&[], "report", "文件夹").is_empty());
+            assert!(search.pending().is_empty());
+            checked.extend(search.retry_paths());
+            assert_eq!(checked.len(), 100);
+            assert!(search.results(&[], "report", "图片").is_empty());
+            assert!(search.pending().is_empty() && search.retry_paths().is_empty());
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn library_and_index_aliases_share_one_row_and_keep_library_spelling() {
+        crate::library::tests::fixture(|dir| {
+            let root = dir.join("samples");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("book.pdf"), b"1").unwrap();
+            let mut search = Search::new(dir);
+            search.start(vec![root.clone()], vec![]);
+            finish(&mut search);
+            let mut local = Item::from_path(&root.join("Book.pdf"));
+            local.tag = "文档资料".to_owned();
+            let mut extended = local.clone();
+            extended.path = fs::canonicalize(&local.path).unwrap();
+            let library = [local, extended];
+            search.results(&library, "book", "文档");
+            let p = &library[0].path;
+            assert_eq!(search.pending(), std::slice::from_ref(p));
+            assert!(search.refresh_cached(&[(p.clone(), p.metadata())].into()));
+            let hits = search.results(&library, "book", "文档");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].path, *p);
+            assert_eq!(hits[0].tag, "文档资料");
+            assert!(search.pending().is_empty());
         });
     }
 

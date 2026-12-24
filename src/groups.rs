@@ -1,7 +1,7 @@
 //! Application groups are a view over existing library entries. Never use a
 //! path read from groups.json to launch, move or open a file directly.
 use super::*;
-use crate::library::{path_key, relative_to, same_or_child, same_path};
+use crate::library::{path_key, relative_to, same_or_child, same_path, JsonSnapshot};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, io, path::Path};
 
@@ -60,6 +60,7 @@ fn updated(records: &[Record], changes: &[Change]) -> Result<Vec<Record>, String
 #[derive(Default)]
 pub(super) struct Store {
     path: Option<PathBuf>,
+    snapshot: JsonSnapshot,
     records: Vec<Record>,
     pub error: Option<String>,
     pub panel: Option<Panel>,
@@ -90,9 +91,9 @@ fn check(records: &[Record]) -> bool {
 impl Store {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("groups.json");
-        let read = || -> io::Result<Vec<Record>> {
+        let read = || -> io::Result<(Vec<Record>, JsonSnapshot)> {
             match fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
                 Ok(info)
                     if !info.is_file()
                         || crate::library::is_link(&info)
@@ -103,16 +104,17 @@ impl Store {
                 Err(e) => return Err(e),
                 _ => (),
             }
-            let records: Vec<Record> = serde_json::from_slice(&fs::read(&path)?)?;
+            let (records, snapshot) = JsonSnapshot::load::<Vec<Record>>(&path)?;
             if !check(&records) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            Ok(records)
+            Ok((records, snapshot))
         };
         match read() {
-            Ok(records) => Self {
+            Ok((records, snapshot)) => Self {
                 path: Some(path),
                 records,
+                snapshot,
                 ..Self::default()
             },
             Err(e) => Self {
@@ -150,13 +152,13 @@ impl Store {
             self.error = Some("请使用 1 至 40 个字符的分组名称。".into());
             return false;
         }
-        let result = crate::library::atomic_write(path, |out| {
+        let result = (|| -> io::Result<()> {
             let json = serde_json::to_vec_pretty(&next)?;
             if json.len() > 8 << 20 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            std::io::Write::write_all(out, &json)
-        });
+            self.snapshot.save(path, json)
+        })();
         match result {
             Err(e) => {
                 self.error = Some(format!("未保存应用分组。{e}"));
@@ -285,16 +287,13 @@ impl Files {
         self.cache.use_disk(dir.join("preview-cache-v1"));
     }
     pub(crate) fn sync_groups(&mut self, lib: &mut Library) {
-        if lib.group_changes.is_empty() {
+        if lib.group_changes.is_empty() || self.groups.path.is_none() {
             return;
         }
         // A restored backup or an external edit may have replaced groups.json
         // since the drawer opened. Never overwrite it from an old in-memory view.
         let current = Store::load(&lib.data_root());
-        if self.groups.path.is_some()
-            && current.path.is_some()
-            && self.groups.records != current.records
-        {
+        if current.path.is_some() && self.groups.snapshot != current.snapshot {
             self.groups = Store {
                 error: Some("检测到外部分组修改，已暂停分组。请重启后核对。".into()),
                 ..Store::default()
@@ -623,7 +622,12 @@ mod tests {
             files.set_dir(&dir);
             assert!(files.groups.merge(a, &items[1..]));
             let Outcome::Moved(dest) = lib
-                .move_to_checked(a, &sub, &FileIdentity::read(a).unwrap())
+                .move_to_checked(
+                    a,
+                    &sub,
+                    &FileIdentity::read(a).unwrap(),
+                    FileIdentity::directory_id(&sub).unwrap(),
+                )
                 .unwrap()
             else {
                 panic!()
@@ -649,8 +653,13 @@ mod tests {
             let outside = base.join("outside");
             fs::create_dir(&outside).unwrap();
             assert!(matches!(
-                lib.move_to_checked(d, &outside, &FileIdentity::read(d).unwrap())
-                    .unwrap(),
+                lib.move_to_checked(
+                    d,
+                    &outside,
+                    &FileIdentity::read(d).unwrap(),
+                    FileIdentity::directory_id(&outside).unwrap()
+                )
+                .unwrap(),
                 Outcome::Moved(_)
             ));
             files.sync_groups(&mut lib);
@@ -687,6 +696,25 @@ mod tests {
     }
 
     #[test]
+    fn all_group_edits_reject_a_restored_file() {
+        fixture(|dir| {
+            let mut store = Store::load(dir);
+            let [a, b, c] = apps();
+            assert!(store.merge(&a.path, &[b.path]));
+            let mut restored = Store::load(dir);
+            assert!(restored.merge(&c.path, &["another.lnk".into()]));
+            let path = dir.join("groups.json");
+            let original = fs::read(&path).unwrap();
+            assert!(!store.rename(0, "new"));
+            assert!(!store.remove(0, None));
+            assert!(!store.merge(&a.path, &[c.path]));
+            assert!(store.error.unwrap().contains("外部修改"));
+            assert_eq!(fs::read(path).unwrap(), original);
+            assert_eq!(Store::load(dir).records.len(), 2);
+        });
+    }
+
+    #[test]
     fn external_edit_is_not_overwritten_from_a_stale_store() {
         fixture(|dir| {
             let mut lib = Library::load(dir, &dir.join("vault"));
@@ -700,6 +728,8 @@ mod tests {
                 .unwrap();
             files.sync_groups(&mut lib);
             assert!(files.groups.error.is_some());
+            // Reloading another view must not silently resume conflict handling.
+            files.sync_groups(&mut lib);
             assert_eq!(fs::read(dir.join("groups.json")).unwrap(), original);
             let mut lib = Library::load(dir, &dir.join("vault"));
             assert_eq!(lib.group_changes.len(), 1);

@@ -19,6 +19,7 @@ impl Library {
         let tracked = self
             .items
             .iter()
+            .chain(self.vaults.values().flat_map(|v| &v.items))
             .map(|item| &item.path)
             .chain(self.file_colors.keys())
             .any(|p| {
@@ -115,6 +116,33 @@ impl Library {
 mod tests {
     use super::*;
     use crate::library::tests::fixture;
+
+    #[test]
+    fn inactive_only_reference_survives_cancel_but_not_confirmed_removal() {
+        fixture(|dir| {
+            let cfg = dir.join("cfg");
+            let a = dir.join("a");
+            let b = dir.join("b");
+            let path = dir.join("file.txt");
+            fs::create_dir(&a).unwrap();
+            fs::write(&path, "original").unwrap();
+            let mut lib = Library::load(&cfg, &a);
+            lib.tag_reference(&path, "重要工作").unwrap();
+            lib.change_root(&b).unwrap();
+            let original = [FileIdentity::read(&path).unwrap()];
+            let paths = std::slice::from_ref(&path);
+            lib.begin_shell(paths, &original).unwrap();
+            lib.finish_shell(paths, false).unwrap();
+            assert_eq!(lib.vaults[&a].items.len(), 1);
+            lib.begin_shell(paths, &original).unwrap();
+            fs::rename(&path, dir.join("elsewhere.txt")).unwrap();
+            let mut recovered = Library::load(&cfg, &b);
+            assert!(recovered.shell_pending.is_empty());
+            fs::write(&path, "replacement").unwrap();
+            recovered.change_root(&a).unwrap();
+            assert!(!recovered.has_record(&path));
+        });
+    }
 
     fn setup(base: &Path) -> (Library, PathBuf) {
         let mut lib = Library::load(&base.join("cfg"), &base.join("vault"));

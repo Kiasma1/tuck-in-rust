@@ -1,6 +1,7 @@
 //! Desktop intake and portable preferences. Neither the vault nor its origin
 //! records are part of an exported preferences file.
 use super::*;
+use library::path_key;
 use organize::{FileIdentity, Outcome};
 use std::{collections::HashSet, io::Write};
 
@@ -14,13 +15,9 @@ pub(super) struct Watch {
     ready: bool,
 }
 
-fn key(path: &Path) -> PathBuf {
-    PathBuf::from(path.to_string_lossy().replace('/', "\\").to_lowercase())
-}
-
 impl Watch {
     fn settle(&mut self, path: &Path) {
-        self.known.insert(key(path), None);
+        self.known.insert(path_key(path), None);
     }
 
     pub(super) fn completed(&mut self, path: &Path, result: &Outcome) {
@@ -28,7 +25,7 @@ impl Watch {
             Outcome::Moved(dest) => {
                 // The worker verified removal. A same-name arrival before the
                 // next poll is a new candidate even if we never saw a gap.
-                self.known.remove(&key(path));
+                self.known.remove(&path_key(path));
                 self.settle(dest);
             }
             Outcome::Restored(dest) => self.settle(dest),
@@ -64,7 +61,7 @@ impl Watch {
         let mut fresh = Vec::new();
         let mut next = HashMap::with_capacity(paths.len());
         for path in paths {
-            let name = key(&path);
+            let name = path_key(&path);
             let previous = self.known.get(&name);
             if !self.ready || matches!(previous, Some(None)) {
                 next.insert(name, None);
@@ -126,7 +123,9 @@ impl Portable {
         }
         let mut paths = HashSet::new();
         if data.mappings.iter().any(|path| {
-            !path.is_absolute() || path.to_string_lossy().contains('\0') || !paths.insert(key(path))
+            !path.is_absolute()
+                || path.to_string_lossy().contains('\0')
+                || !paths.insert(path_key(path))
         }) {
             return Err("映射目录需要使用不重复的绝对路径".into());
         }
@@ -192,7 +191,7 @@ fn apply_import(
     imported.watch = false;
     let result = imported.write(dir);
     if let Err(err) = result {
-        lib.save().map_err(|undo| {
+        lib.rollback_import(after).map_err(|undo| {
             format!(
                 "保存失败，{err}。恢复失败，{undo}。备份位于 {}",
                 backup.display()
@@ -225,8 +224,11 @@ impl App {
         let Some(shared) = shared else {
             return Vec::new();
         };
-        let resolved = |p: &Path| key(&fs::canonicalize(p).unwrap_or_else(|_| p.to_owned()));
-        if resolved(desktop).starts_with(resolved(&shared)) {
+        let (Ok(personal), Ok(public)) = (fs::canonicalize(desktop), fs::canonicalize(shared))
+        else {
+            return Vec::new();
+        };
+        if library::same_or_child(&personal, &public) {
             return Vec::new();
         }
         library::scan_desktop(
@@ -362,6 +364,19 @@ mod tests {
             .map(|(p, _)| p)
             .collect()
         }
+    }
+
+    #[test]
+    fn imported_mappings_reject_aliases_just_like_manual_mapping() {
+        library::tests::fixture(|base| {
+            let mut lib = Library::load(&base.join("cfg"), &base.join("vault"));
+            lib.add_mapping(PathBuf::from(r"D:\docs")).unwrap();
+            let alias = PathBuf::from(r"\\?\D:\DOCS");
+            assert!(lib.add_mapping(alias.clone()).is_err());
+            let mut export = Portable::capture(&Prefs::default(), &lib);
+            export.mappings.push(alias);
+            assert!(Portable::decode(&serde_json::to_vec(&export).unwrap()).is_err());
+        });
     }
 
     #[test]

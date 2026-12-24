@@ -1,7 +1,7 @@
 //! File picker, desktop watcher and direct drops share the desktop batch worker.
 //! Only the worker writes the library until the UI consumes its final snapshot.
 use super::*;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 pub(crate) enum Operation {
     Collect {
@@ -11,17 +11,22 @@ pub(crate) enum Operation {
         // Watch jobs and confirmation dialogs carry the versions seen before dispatch.
         expected: Option<Vec<FileIdentity>>,
     },
-    Move(PathBuf),
+    Move(PathBuf, library::FileId),
     Restore,
 }
 
 impl Operation {
+    pub(crate) fn moving(dir: PathBuf) -> Result<Self, String> {
+        let id = FileIdentity::directory_id(&dir)?;
+        Ok(Self::Move(dir, id))
+    }
+
     // The same selection can arrive in either order from a grid, search or
     // Explorer. Decide containment before touching any source. Preserve the
     // original spelling for moves, index updates, and shell drag payloads.
-    fn root_mask(paths: &[PathBuf]) -> Result<Vec<bool>, String> {
+    pub(crate) fn roots(paths: &[PathBuf]) -> Result<Vec<usize>, String> {
         if paths.len() < 2 {
-            return Ok(vec![true; paths.len()]);
+            return Ok(vec![0; paths.len()]);
         }
         let keys = paths
             .iter()
@@ -31,29 +36,32 @@ impl Operation {
                     .map_err(|e| format!("无法核对所选路径 {} · {e}", path.display()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut roots: HashSet<&Path> = keys.iter().map(PathBuf::as_path).collect();
-        // Keep the set of all ancestors intact until every item has been checked.
-        let mut selected: Vec<_> = keys
+        // Keep the first spelling of each path and assign every explicit
+        // child to its outermost selected ancestor, independent of order.
+        let indices: HashMap<&Path, usize> = keys
             .iter()
-            .map(|path| {
-                !path
-                    .ancestors()
-                    .skip(1)
-                    .any(|ancestor| roots.contains(ancestor))
-            })
+            .enumerate()
+            .rev()
+            .map(|(i, key)| (key.as_path(), i))
             .collect();
-        for (take, key) in selected.iter_mut().zip(&keys) {
-            *take &= roots.remove(key.as_path());
-        }
-        Ok(selected)
+        Ok(keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                key.ancestors()
+                    .filter_map(|a| indices.get(a).copied())
+                    .last()
+                    .unwrap_or(i)
+            })
+            .collect())
     }
 
     pub(crate) fn top_level(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
-        let mask = Self::root_mask(&paths)?;
+        let roots = Self::roots(&paths)?;
         Ok(paths
             .into_iter()
-            .zip(mask)
-            .filter_map(|(p, keep)| keep.then_some(p))
+            .enumerate()
+            .filter_map(|(i, path)| (i == roots[i]).then_some(path))
             .collect())
     }
 
@@ -82,7 +90,7 @@ impl Operation {
         match self {
             Self::Collect { copy: true, .. } => "复制收纳",
             Self::Collect { .. } => "移动收纳",
-            Self::Move(_) => "移动",
+            Self::Move(..) => "移动",
             Self::Restore => "还原",
         }
     }
@@ -108,7 +116,7 @@ impl Operation {
                 } => versions.get(i).cloned(),
                 _ => FileIdentity::read(path),
             };
-            if matches!(self, Self::Move(_)) {
+            if matches!(self, Self::Move(..)) {
                 if let Err(e) = lib.check_source(path) {
                     report(i, Outcome::Failed(e));
                     return;
@@ -120,9 +128,31 @@ impl Operation {
             }
             originals.push(original);
         }
-        let selected = if matches!(self, Self::Move(_)) && paths.len() > 1 {
-            match Self::root_mask(paths) {
-                Ok(mask) => Some(mask),
+        let collapse = matches!(self, Self::Move(..))
+            || matches!(
+                self,
+                Self::Collect {
+                    expected: Some(_),
+                    ..
+                }
+            ) && originals.iter().flatten().any(|item| item.stamp.directory);
+        let mut covered = HashMap::<usize, Vec<usize>>::new();
+        let roots = if collapse && paths.len() > 1 {
+            match Self::roots(paths) {
+                Ok(roots) => {
+                    for (i, &root) in roots.iter().enumerate() {
+                        if i != root {
+                            if originals[i].is_none()
+                                || FileIdentity::read(&paths[i]) != originals[i]
+                            {
+                                report(i, Outcome::Failed("所选子项已变化，已取消移动".into()));
+                                return;
+                            }
+                            covered.entry(root).or_default().push(i);
+                        }
+                    }
+                    Some(roots)
+                }
                 Err(e) => {
                     report(0, Outcome::Failed(e));
                     return;
@@ -131,11 +161,11 @@ impl Operation {
         } else {
             None
         };
-        for (i, (path, original)) in paths.iter().zip(originals).enumerate() {
+        for (i, (path, original)) in paths.iter().zip(&originals).enumerate() {
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            if selected.as_ref().is_some_and(|mask| !mask[i]) {
+            if roots.as_ref().is_some_and(|roots| roots[i] != i) {
                 // Account for an alias or a child without moving it separately.
                 report(i, Outcome::Pending);
                 continue;
@@ -144,8 +174,16 @@ impl Operation {
                 report(i, Outcome::Failed("项目已变化或无法访问，已跳过".into()));
                 continue;
             };
+            if covered.get(&i).is_some_and(|children| {
+                children
+                    .iter()
+                    .any(|&child| FileIdentity::read(&paths[child]) != originals[child])
+            }) {
+                report(i, Outcome::Failed("所选子项已变化，已取消移动".into()));
+                return;
+            }
             if !matches!(self, Self::Collect { .. })
-                && Some(&original) != FileIdentity::read(path).as_ref()
+                && Some(original) != FileIdentity::read(path).as_ref()
             {
                 report(i, Outcome::Failed("项目已变化或无法访问，已跳过".into()));
                 continue;
@@ -156,9 +194,9 @@ impl Operation {
                     copy,
                     subfolders,
                     ..
-                } => lib.collect_checked(path, tag.as_deref(), *copy, *subfolders, Some(&original)),
-                Self::Move(dir) => lib.move_to_checked(path, dir, &original),
-                Self::Restore => lib.restore_checked(path, &original),
+                } => lib.collect_checked(path, tag.as_deref(), *copy, *subfolders, Some(original)),
+                Self::Move(dir, id) => lib.move_to_checked(path, dir, original, *id),
+                Self::Restore => lib.restore_checked(path, original),
             };
             let outcome = result.unwrap_or_else(Outcome::Failed);
             let suspended = matches!(outcome, Outcome::Review(_)) && lib.load_error().is_some();
@@ -314,7 +352,7 @@ impl App {
         if self.sandbox
             && !matches!(op, Operation::Collect { copy: true, .. })
             && (paths.iter().any(|p| !self.allowed_path(p))
-                || matches!(&op, Operation::Move(dir) if !self.allowed_path(dir)))
+                || matches!(&op, Operation::Move(dir, _) if !self.allowed_path(dir)))
         {
             self.notify("测试模式仅允许复制外部文件");
             return;
@@ -438,7 +476,7 @@ mod tests {
                 let roots = Operation::top_level(paths.clone()).unwrap();
                 assert_eq!(roots.len(), 2);
                 assert!(roots.contains(&project) && roots.contains(&sibling));
-                let job = Transfer::new(&lib, paths, Operation::Move(dest.clone()));
+                let job = Transfer::new(&lib, paths, Operation::moving(dest.clone()).unwrap());
                 let (events, _) = finish(&job);
                 assert_eq!(
                     events
@@ -462,6 +500,75 @@ mod tests {
                 assert!(!project.exists() && !dest.join("child.txt").exists());
             });
         }
+    }
+
+    #[test]
+    fn confirmed_nested_selection_keeps_every_explicit_version() {
+        fixture(|base| {
+            let lib = Library::load(&base.join("cfg"), &base.join("vault"));
+            let parent = base.join("project");
+            let child = parent.join("sub/file.txt");
+            fs::create_dir_all(child.parent().unwrap()).unwrap();
+            fs::write(&child, b"old").unwrap();
+            let paths = vec![child.clone(), parent.clone()];
+            let op = Operation::confirmed_drop(&paths, None, false, || {
+                fs::write(&child, b"modified").unwrap();
+                true
+            })
+            .unwrap()
+            .unwrap();
+            let (events, saved) = finish(&Transfer::new(&lib, paths.clone(), op));
+            assert!(matches!(&events[..], [(0, Outcome::Failed(_))]));
+            assert!(parent.is_dir() && !saved.files_may_have_changed);
+            let op = Operation::confirmed_drop(&paths, None, false, || true)
+                .unwrap()
+                .unwrap();
+            let (events, _) = finish(&Transfer::new(&lib, paths, op));
+            assert!(matches!(
+                &events[..],
+                [(0, Outcome::Pending), (1, Outcome::Moved(_))]
+            ));
+            assert_eq!(
+                fs::read(lib.root.join("project/sub/file.txt")).unwrap(),
+                b"modified"
+            );
+        });
+    }
+
+    #[test]
+    fn move_target_is_pinned_from_drop_through_the_last_item() {
+        fixture(|base| {
+            let mut lib = Library::load(&base.join("cfg"), &base.join("vault"));
+            let target = base.join("mapped");
+            let previous = base.join("old");
+            fs::create_dir(&target).unwrap();
+            let paths = ["a.txt", "b.txt", "c.txt"].map(|name| base.join(name));
+            for path in &paths {
+                fs::write(path, b"keep").unwrap();
+            }
+            let op = Operation::moving(target.clone()).unwrap();
+            let mut events = Vec::new();
+            op.run(&mut lib, &paths, &AtomicBool::new(false), |i, result| {
+                events.push(result);
+                if i == 0 {
+                    fs::rename(&target, &previous).unwrap();
+                    fs::create_dir(&target).unwrap();
+                }
+            });
+            assert!(matches!(events[0], Outcome::Moved(_)));
+            assert!(events[1..].iter().all(|r| matches!(r, Outcome::Failed(_))));
+            assert!(previous.join("a.txt").is_file() && paths[1].is_file() && paths[2].is_file());
+            assert_eq!(target.read_dir().unwrap().count(), 0);
+            op.run(
+                &mut lib,
+                &paths[1..],
+                &AtomicBool::new(false),
+                |_, result| {
+                    assert!(matches!(result, Outcome::Failed(_)));
+                },
+            );
+            assert!(paths[1].is_file() && paths[2].is_file());
+        });
     }
 
     #[test]
@@ -668,13 +775,17 @@ mod tests {
             fs::create_dir(&here).unwrap();
             let file = here.join("here.txt");
             fs::write(&file, "keep").unwrap();
-            let job = Transfer::new(&lib, vec![file.clone()], Operation::Move(here.clone()));
+            let job = Transfer::new(
+                &lib,
+                vec![file.clone()],
+                Operation::moving(here.clone()).unwrap(),
+            );
             let (events, after) = finish(&job);
             assert!(matches!(&events[..], [(0, Outcome::Failed(_))]));
             assert!(!after.files_may_have_changed);
             let other = base.join("other.txt");
             fs::write(&other, "move").unwrap();
-            let job = Transfer::new(&after, vec![other, file], Operation::Move(here));
+            let job = Transfer::new(&after, vec![other, file], Operation::moving(here).unwrap());
             let (events, after) = finish(&job);
             assert!(matches!(
                 &events[..],
@@ -696,13 +807,17 @@ mod tests {
             let job = Transfer::new(
                 &lib,
                 vec![file.clone(), base.join("missing")],
-                Operation::Move(dest.clone()),
+                Operation::moving(dest.clone()).unwrap(),
             );
             let (events, after) = finish(&job);
             assert!(matches!(&events[..], [(1, Outcome::Failed(_))]));
             assert!(!after.files_may_have_changed);
             assert!(file.exists());
-            let job = Transfer::new(&lib, vec![file.clone()], Operation::Move(dest.clone()));
+            let job = Transfer::new(
+                &lib,
+                vec![file.clone()],
+                Operation::moving(dest.clone()).unwrap(),
+            );
             let (events, _) = finish(&job);
             assert!(
                 matches!(&events[..], [(0, Outcome::Moved(p))] if p.parent()==Some(dest.as_path()) && fs::read(p).unwrap()==b"new")
