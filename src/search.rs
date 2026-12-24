@@ -5,7 +5,8 @@ use crate::library::{
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::{BinaryHeap, HashSet, VecDeque},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufReader},
     path::{Path, PathBuf},
@@ -512,6 +513,36 @@ enum ScanState {
     Dirty,
 }
 
+// The scan and its cache remain intact. Only observations that differ from
+// them are kept here. Group by parent to avoid joining 420k paths per query.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Observation {
+    Missing,
+    Present {
+        folder: bool,
+        size: u64,
+        modified: u64,
+    },
+}
+
+impl Observation {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        let mut item = Item::default();
+        item.update(meta);
+        Self::from_item(&item)
+    }
+
+    fn from_item(item: &Item) -> Self {
+        Self::Present {
+            folder: item.is_dir,
+            size: item.size,
+            modified: item.modified,
+        }
+    }
+}
+
+type Changes = HashMap<OsString, Observation>;
+
 pub struct Search {
     state: ScanState,
     cache: PathBuf,
@@ -522,6 +553,10 @@ pub struct Search {
     pub truncated: bool,
     index: Postings,
     previous: RefCell<LastQuery>,
+    changes: HashMap<PathBuf, Changes>,
+    retry: VecDeque<PathBuf>,
+    checked: HashSet<PathBuf>,
+    pending: Vec<PathBuf>,
 }
 
 impl Search {
@@ -536,6 +571,10 @@ impl Search {
             truncated: false,
             index: Postings::default(),
             previous: RefCell::default(),
+            changes: HashMap::new(),
+            retry: VecDeque::new(),
+            checked: HashSet::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -560,6 +599,10 @@ impl Search {
         self.dirs.clear();
         self.index = Postings::default();
         self.previous.take();
+        self.changes.clear();
+        self.retry.clear();
+        self.checked.clear();
+        self.pending.clear();
         thread::spawn(move || scan(path, roots, mapped, read_cache, tx, cancel));
     }
 
@@ -616,15 +659,116 @@ impl Search {
         self.state = ScanState::Dirty;
         self.previous.take();
     }
-    pub(super) fn refresh_cached(&mut self, stats: &crate::runtime::FileStats) -> bool {
-        let items = &mut self.previous.get_mut().items;
-        let before = items.len();
-        items.retain(|item| !matches!(stats.get(&item.path),Some(Err(e)) if e.kind()==io::ErrorKind::NotFound));
-        let updated = crate::runtime::update_metadata(items, stats);
-        updated || before != items.len()
+
+    fn observed(&self, path: &Path) -> Option<Observation> {
+        self.changes
+            .get(path.parent()?)?
+            .get(path.file_name()?)
+            .copied()
     }
 
-    pub fn query(&self, q: &str, filter: &str) -> Vec<Item> {
+    fn observe(&mut self, path: &Path, next: Observation) -> bool {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        if self.observed(path) == Some(next) {
+            return false;
+        }
+        let entries = self.changes.entry(parent.to_owned()).or_default();
+        if entries.insert(name.to_owned(), next).is_none() {
+            // Keep probing even after the last row disappeared or changed
+            // category. A new scan drops all overrides and restarts the queue.
+            self.retry.push_back(path.to_owned());
+        }
+        true
+    }
+
+    pub(super) fn pending(&self) -> &[PathBuf] {
+        &self.pending
+    }
+
+    pub(super) fn retry_paths(&mut self) -> Vec<PathBuf> {
+        let n = self.retry.len().min(64);
+        let paths = self.retry.iter().take(n).cloned().collect();
+        self.retry.rotate_left(n);
+        paths
+    }
+
+    pub(super) fn refresh_cached(&mut self, stats: &crate::runtime::FileStats) -> bool {
+        let mut rerank = false;
+        for (path, result) in stats {
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.checked.remove(path);
+                    rerank |= self.observe(path, Observation::Missing);
+                }
+                Ok(meta) if self.observed(path).is_some() => {
+                    rerank |= self.observe(path, Observation::from_meta(meta));
+                }
+                _ => {}
+            }
+        }
+        let mut changed = Vec::new();
+        for item in &self.previous.get_mut().items {
+            if let Some(Ok(meta)) = stats.get(&item.path) {
+                let next = Observation::from_meta(meta);
+                if next != Observation::from_item(item) {
+                    changed.push((item.path.clone(), next));
+                }
+            }
+        }
+        for (path, observation) in changed {
+            rerank |= self.observe(&path, observation);
+        }
+        if rerank {
+            self.previous.take();
+        }
+        let mut checked = false;
+        for path in &self.pending {
+            if stats.contains_key(path) && self.observed(path) != Some(Observation::Missing) {
+                checked |= self.checked.insert(path.clone());
+            }
+        }
+        rerank || checked
+    }
+
+    // The UI only receives checked rows. New candidates are validated by
+    // MetadataRefresh; holes get filled immediately on its next reply.
+    pub(super) fn results(&mut self, library: &[Item], q: &str, filter: &str) -> Vec<Item> {
+        let accepts = matcher(q, filter);
+        let mut seen = HashSet::new();
+        let mut rows: Vec<_> = library
+            .iter()
+            .filter(|item| {
+                accepts(item)
+                    && self.observed(&item.path) != Some(Observation::Missing)
+                    && seen.insert(item.path.clone())
+            })
+            .take(LIMIT)
+            .cloned()
+            .collect();
+        if rows.len() < LIMIT {
+            rows.extend(
+                self.query(q, filter)
+                    .into_iter()
+                    .filter(|item| seen.insert(item.path.clone()))
+                    .take(LIMIT - rows.len()),
+            );
+        }
+        self.checked.retain(|path| seen.contains(path));
+        self.pending.clear();
+        rows.retain(|item| {
+            if self.checked.contains(&item.path) {
+                true
+            } else {
+                self.pending.push(item.path.clone());
+                false
+            }
+        });
+        rows
+    }
+
+    fn query(&self, q: &str, filter: &str) -> Vec<Item> {
         if q.trim().is_empty() {
             return vec![];
         }
@@ -634,13 +778,22 @@ impl Search {
         }
         let terms = Terms::new(q, filter);
         let mut best = BinaryHeap::with_capacity(LIMIT + 1);
-        let consider = |best: &mut BinaryHeap<_>, di: usize, ei: usize, penalty: i32| {
+        let consider = |best: &mut BinaryHeap<_>,
+                        di: usize,
+                        ei: usize,
+                        penalty: i32,
+                        changes: Option<&Changes>| {
             let dir = &self.dirs[di];
             let e = &dir.entries[ei];
-            if !terms.accepts(&e.key, &dir.key, e.kind) {
+            let (folder, category) = match changes.and_then(|c| c.get(OsStr::new(&e.name))) {
+                Some(Observation::Missing) => return,
+                Some(Observation::Present { folder, .. }) => (*folder, kind(&e.key, *folder)),
+                None => (e.folder, e.kind),
+            };
+            if !terms.accepts(&e.key, &dir.key, category) {
                 return;
             }
-            let score = terms.score(&e.key, penalty, e.folder);
+            let score = terms.score(&e.key, penalty, folder);
             let rank = (-score, e.key.len(), &e.key, di, ei);
             if best.len() < LIMIT {
                 best.push(rank);
@@ -656,6 +809,7 @@ impl Search {
                     di as usize,
                     ei as usize,
                     depth(&self.dirs[di as usize].key),
+                    self.changes.get(&self.dirs[di as usize].path),
                 );
             }
         } else {
@@ -670,8 +824,9 @@ impl Search {
                     continue;
                 }
                 let penalty = depth(&dir.key);
+                let changes = self.changes.get(&dir.path);
                 for ei in 0..dir.entries.len() {
-                    consider(&mut best, di, ei, penalty);
+                    consider(&mut best, di, ei, penalty, changes);
                 }
             }
         }
@@ -681,16 +836,23 @@ impl Search {
             .map(|(_, _, _, di, ei)| {
                 let dir = &self.dirs[di];
                 let entry = &dir.entries[ei];
+                let path = dir.path.join(&entry.name);
+                let (is_dir, size, modified) = match self.observed(&path) {
+                    Some(Observation::Present {
+                        folder,
+                        size,
+                        modified,
+                    }) => (folder, size, modified),
+                    _ => (entry.folder, entry.size, entry.modified),
+                };
                 Item {
-                    path: dir.path.join(&entry.name),
-                    tag: String::new(),
-                    is_dir: entry.folder,
-                    size: entry.size,
-                    modified: entry.modified,
+                    path,
+                    is_dir,
+                    size,
+                    modified,
                     ..Item::default()
                 }
             })
-            .filter(|i| i.path.exists())
             .collect();
         *previous = LastQuery {
             q: q.into(),
@@ -744,6 +906,160 @@ mod tests {
             fs::rename(&old, root.join("other.pdf")).unwrap();
             assert!(s.refresh_cached(&[(old.clone(), old.metadata())].into()));
             assert!(s.query("report", "").is_empty());
+        });
+    }
+
+    #[test]
+    fn missing_hits_before_the_limit_are_replaced_for_both_sources() {
+        crate::library::tests::fixture(|base| {
+            let first_live = LIMIT + 3;
+            let count = first_live + LIMIT;
+            let paths: Vec<_> = (0..count)
+                .map(|i| base.join(format!("sample-{i:03}.pdf")))
+                .collect();
+            let sample = base.join("probe");
+            fs::write(&sample, b"ok").unwrap();
+            let metadata = sample.metadata().unwrap();
+            let mut library: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    let mut item = Item {
+                        path: path.clone(),
+                        tag: "keep".into(),
+                        ..Item::default()
+                    };
+                    item.update(&metadata);
+                    item
+                })
+                .collect();
+            for local in [true, false] {
+                let mut search = Search::new(base);
+                if !local {
+                    let mut dir = Directory {
+                        path: base.to_owned(),
+                        key: String::new(),
+                        entries: library
+                            .iter()
+                            .map(|item| Entry {
+                                name: item
+                                    .path
+                                    .file_name()
+                                    .unwrap()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                key: String::new(),
+                                kind: "",
+                                folder: false,
+                                size: item.size,
+                                modified: item.modified,
+                            })
+                            .collect(),
+                    };
+                    dir.prepare();
+                    search.dirs.push(Arc::new(dir));
+                    search.index = Postings::build(&search.dirs);
+                }
+                let rows = if local {
+                    library.as_mut_slice()
+                } else {
+                    &mut []
+                };
+                for pass in 0..=3 {
+                    let got = search.results(rows, "sample", "文档");
+                    assert!(got
+                        .iter()
+                        .all(|item| paths[first_live..].contains(&item.path)));
+                    if pass == 3 {
+                        assert!(search.pending().is_empty());
+                        assert!(got
+                            .iter()
+                            .map(|item| &item.path)
+                            .eq(paths[first_live..].iter()));
+                        break;
+                    }
+                    assert_eq!(search.pending().len(), [LIMIT, LIMIT, 3][pass]);
+                    let stats = search
+                        .pending()
+                        .iter()
+                        .map(|path| {
+                            let result = if paths[..first_live].contains(path) {
+                                Err(io::ErrorKind::NotFound.into())
+                            } else {
+                                Ok(metadata.clone())
+                            };
+                            (path.clone(), result)
+                        })
+                        .collect();
+                    crate::runtime::update_metadata(rows, &stats);
+                    assert!(search.refresh_cached(&stats));
+                }
+                assert_eq!(library.len(), count);
+                assert!(library.iter().all(|item| item.tag == "keep"));
+                assert_eq!(search.retry_paths().len(), 64);
+            }
+        });
+    }
+
+    #[test]
+    fn only_confirmed_missing_is_hidden_and_retries_can_restore_the_last_hit() {
+        crate::library::tests::fixture(|base| {
+            let path = base.join("resumed.txt");
+            let mut library = [Item {
+                path: path.clone(),
+                tag: "keep".into(),
+                ..Item::default()
+            }];
+            let mut search = Search::new(base);
+            assert!(search.results(&library, "resumed", "").is_empty());
+            assert!(search.refresh_cached(
+                &[(path.clone(), Err(io::ErrorKind::PermissionDenied.into()))].into()
+            ));
+            assert_eq!(search.results(&library, "resumed", "").len(), 1);
+            assert!(search.refresh_cached(&[(path.clone(), path.metadata())].into()));
+            assert!(search.results(&library, "resumed", "").is_empty());
+            assert!(search.pending().is_empty());
+            assert!(!search
+                .refresh_cached(&[(path.clone(), Err(io::ErrorKind::TimedOut.into()))].into()));
+            assert!(search.results(&library, "resumed", "").is_empty());
+            assert_eq!(search.retry_paths(), vec![path.clone()]);
+            fs::write(&path, b"back").unwrap();
+            let stats = [(path.clone(), path.metadata())].into();
+            assert!(crate::runtime::update_metadata(&mut library, &stats));
+            assert!(search.refresh_cached(&stats));
+            search.results(&library, "resumed", "");
+            assert!(search.refresh_cached(&stats));
+            let hits = search.results(&library, "resumed", "");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].tag, "keep");
+            assert_eq!(hits[0].size, 4);
+        });
+    }
+
+    #[test]
+    fn replacing_a_document_with_a_folder_reranks_and_refilters_without_rescanning() {
+        crate::library::tests::fixture(|base| {
+            let root = base.join("root");
+            fs::create_dir(&root).unwrap();
+            let path = root.join("report.pdf");
+            fs::write(&path, b"text").unwrap();
+            let mut search = Search::new(base);
+            search.start(vec![root], vec![]);
+            finish(&mut search);
+            assert_eq!(search.query("report", "文档").len(), 1);
+            fs::rename(&path, base.join("saved")).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(search.refresh_cached(&[(path.clone(), path.metadata())].into()));
+            assert!(search.query("report", "文档").is_empty());
+            assert!(search.query("report", "文件夹")[0].is_dir);
+            assert!(search.query("report", "全部")[0].is_dir);
+            fs::rename(&path, base.join("folder")).unwrap();
+            fs::rename(base.join("saved"), &path).unwrap();
+            assert!(search.refresh_cached(&[(path.clone(), path.metadata())].into()));
+            assert!(search.query("report", "文件夹").is_empty());
+            let hit = search.query("report", "文档").pop().unwrap();
+            assert!(!hit.is_dir);
+            assert_eq!(hit.size, 4);
+            assert!(!search.busy());
         });
     }
 

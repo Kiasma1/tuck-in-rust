@@ -339,6 +339,7 @@ impl App {
         );
     }
     pub(super) fn reload_files(&mut self, files_may_have_changed: bool) {
+        self.files.sync_groups(&mut self.library);
         self.directory = None;
         self.listed = None;
         self.search.after_operation(files_may_have_changed);
@@ -575,7 +576,7 @@ impl App {
                     if let Err(e) = self.library.forget(&path) {
                         self.notify(e)
                     } else {
-                        self.refresh()
+                        self.reload_files(false)
                     }
                 }
             }

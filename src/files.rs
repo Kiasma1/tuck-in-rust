@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
 };
 #[path = "groups.rs"]
-mod groups;
+pub(crate) mod groups;
 
 pub enum Action {
     Close,
@@ -1106,7 +1106,7 @@ impl Files {
         hover: bool,
         list: bool,
     ) -> bool {
-        use crate::preview::media::{Cmd, Playback};
+        use crate::preview::media::Playback;
         let same = self
             .inline
             .as_ref()
@@ -1139,7 +1139,7 @@ impl Files {
                     center(
                         &p,
                         pos2(mid.x, base),
-                        "无法播放 · 双击打开",
+                        "点击重试 · 双击打开",
                         10.,
                         gray(225),
                         false,
@@ -1207,15 +1207,13 @@ impl Files {
                 ));
             }
             if hit.clicked() {
+                let start = || Playback::start(ui.ctx(), item.path.clone(), kind);
                 if !same {
-                    self.inline = Some((
-                        item.path.clone(),
-                        Playback::start(ui.ctx(), item.path.clone(), kind),
-                    ));
+                    self.inline = Some((item.path.clone(), start()));
                 }
                 self.inline_visible = true;
-                if let Some((_, player)) = &self.inline {
-                    player.send(Cmd::Toggle);
+                if let Some((_, player)) = &mut self.inline {
+                    player.toggle(start);
                 }
                 ui.ctx().request_repaint();
             }
@@ -2580,10 +2578,9 @@ impl Files {
                 #[cfg(windows)]
                 if !file.is_dir {
                     if let Some(kind) = crate::preview::media_kind(&ext(&file.path)) {
-                        use crate::preview::media::{Cmd, Playback};
-                        let media = look.media.get_or_insert_with(|| {
-                            Playback::start(ui.ctx(), file.path.clone(), kind)
-                        });
+                        use crate::preview::media::Playback;
+                        let start = || Playback::start(ui.ctx(), file.path.clone(), kind);
+                        let media = look.media.get_or_insert_with(start);
                         media.poll(ui.ctx());
                         let video_box = rect(
                             inner.left(),
@@ -2610,9 +2607,6 @@ impl Files {
                                 self.action = Some(Action::Open(file.path.clone()));
                                 close = true;
                             }
-                            if data.failed {
-                                return;
-                            }
                         } else if let Some(pic) = &media.picture {
                             photo(p, video_box, pic, false)
                         } else {
@@ -2623,17 +2617,27 @@ impl Files {
                         if button(
                             ui,
                             rect(inner.left() + 8., bar_y - 13., 56., 26.),
-                            &tr(if data.playing { "暂停" } else { "播放" }),
+                            &tr(if data.failed {
+                                "重试"
+                            } else if data.playing {
+                                "暂停"
+                            } else {
+                                "播放"
+                            }),
                             false,
                         ) {
-                            media.send(Cmd::Toggle);
+                            media.toggle(start);
+                            ui.ctx().request_repaint();
+                        }
+                        if media.data.failed {
+                            return;
                         }
                         let track = rect(inner.left() + 80., bar_y - 3., inner.width() - 203., 6.);
                         timeline(ui, p, media, track, Id::new("media-timeline"), false);
                         center(
                             p,
                             pos2(inner.right() - 57., bar_y),
-                            playback_time(data),
+                            playback_time(&media.data),
                             11.,
                             gray(183),
                             false,

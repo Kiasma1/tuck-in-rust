@@ -1,14 +1,60 @@
 //! Application groups are a view over existing library entries. Never use a
 //! path read from groups.json to launch, move or open a file directly.
 use super::*;
+use crate::library::{path_key, relative_to, same_or_child, same_path};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, io, path::Path};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Record {
+pub(crate) struct Record {
     name: String,
     members: Vec<PathBuf>,
+}
+
+// Committed in library.json with each confirmed file operation. A snapshot
+// bridges the two atomic writes, even if a batch reuses a previous name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum Change {
+    Move(PathBuf, PathBuf),
+    Remove(PathBuf),
+    Snapshot {
+        before: Vec<Record>,
+        after: Vec<Record>,
+    },
+}
+
+fn updated(records: &[Record], changes: &[Change]) -> Result<Vec<Record>, String> {
+    let mut next = records.to_vec();
+    for change in changes {
+        if let Change::Snapshot { before, after } = change {
+            if next != *before && next != *after {
+                return Err("应用分组已被其他程序修改，请核对分组备份".into());
+            }
+            next.clone_from(after);
+            continue;
+        }
+        for group in &mut next {
+            group.members.retain_mut(|path| match change {
+                Change::Remove(src) => !same_or_child(path, src),
+                Change::Move(src, dest) => {
+                    if let Some(rest) = relative_to(path, src) {
+                        *path = if rest.as_os_str().is_empty() {
+                            dest.clone()
+                        } else {
+                            dest.join(rest)
+                        };
+                        app(path)
+                    } else {
+                        !same_or_child(path, dest)
+                    }
+                }
+                Change::Snapshot { .. } => unreachable!(),
+            });
+        }
+        next.retain(|r| r.members.len() >= 2);
+    }
+    Ok(next)
 }
 
 #[derive(Default)]
@@ -37,7 +83,7 @@ fn check(records: &[Record]) -> bool {
             && r.name.chars().count() <= 40
             && !r.name.chars().any(char::is_control)
             && r.members.len() >= 2
-            && r.members.iter().all(|p| app(p) && seen.insert(p))
+            && r.members.iter().all(|p| app(p) && seen.insert(path_key(p)))
     })
 }
 
@@ -75,6 +121,27 @@ impl Store {
             },
         }
     }
+    fn sync(&mut self, lib: &mut Library) -> Result<(), String> {
+        if self.path.is_none() {
+            return Err(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "无法读取应用分组".into()));
+        }
+        let next = updated(&self.records, &lib.group_changes)?;
+        if next != self.records {
+            lib.save_group_changes(vec![Change::Snapshot {
+                before: self.records.clone(),
+                after: next.clone(),
+            }])?;
+            if !self.commit(next) {
+                return Err(self.error.clone().unwrap_or_else(|| "保存分组失败".into()));
+            }
+            self.panel = None;
+        }
+        lib.save_group_changes(vec![])
+    }
+
     fn commit(&mut self, next: Vec<Record>) -> bool {
         let Some(path) = self.path.as_ref() else {
             return false;
@@ -111,13 +178,13 @@ impl Store {
         let mut slots = HashMap::new();
         for (id, rec) in self.records.iter().enumerate() {
             for path in &rec.members {
-                slots.insert(path, id);
+                slots.insert(path_key(path), id);
             }
         }
         let mut visible: HashMap<usize, Vec<&'a Item>> = HashMap::new();
         items.retain(|item| {
             if !item.is_dir {
-                if let Some(id) = slots.get(&item.path) {
+                if let Some(id) = slots.get(&path_key(&item.path)) {
                     let group = visible.entry(*id).or_default();
                     group.push(item);
                     return group.len() == 1;
@@ -141,13 +208,16 @@ impl Store {
             .collect()
     }
     pub fn merge(&mut self, target: &Path, sources: &[PathBuf]) -> bool {
-        if !app(target) || sources.is_empty() || sources.iter().any(|p| p == target || !app(p)) {
+        if !app(target)
+            || sources.is_empty()
+            || sources.iter().any(|p| same_path(p, target) || !app(p))
+        {
             return false;
         }
         let mut next = self.records.clone();
         let existing = next
             .iter()
-            .position(|r| r.members.iter().any(|p| p == target));
+            .position(|r| r.members.iter().any(|p| same_path(p, target)));
         let Record { name, mut members } =
             existing
                 .map(|index| next.remove(index))
@@ -155,15 +225,15 @@ impl Store {
                     name: tr("应用分组"),
                     members: vec![target.to_owned()],
                 });
-        let mut affected: HashSet<_> = members.iter().cloned().collect();
+        let mut affected: HashSet<_> = members.iter().map(|p| path_key(p)).collect();
         members.extend(
             sources
                 .iter()
-                .filter(|p| affected.insert((*p).clone()))
+                .filter(|p| affected.insert(path_key(p)))
                 .cloned(),
         );
         for rec in &mut next {
-            rec.members.retain(|p| !affected.contains(p));
+            rec.members.retain(|p| !affected.contains(&path_key(p)));
         }
         next.retain(|r| r.members.len() >= 2);
         next.push(Record { name, members });
@@ -183,7 +253,7 @@ impl Store {
             return false;
         };
         if let Some(path) = member {
-            rec.members.retain(|p| p != path);
+            rec.members.retain(|p| !same_path(p, path));
         }
         if member.is_none() || rec.members.len() < 2 {
             next.remove(id);
@@ -213,6 +283,31 @@ impl Files {
     pub fn set_dir(&mut self, dir: &Path) {
         self.groups = Store::load(dir);
         self.cache.use_disk(dir.join("preview-cache-v1"));
+    }
+    pub(crate) fn sync_groups(&mut self, lib: &mut Library) {
+        if lib.group_changes.is_empty() {
+            return;
+        }
+        // A restored backup or an external edit may have replaced groups.json
+        // since the drawer opened. Never overwrite it from an old in-memory view.
+        let current = Store::load(&lib.data_root());
+        if self.groups.path.is_some()
+            && current.path.is_some()
+            && self.groups.records != current.records
+        {
+            self.groups = Store {
+                error: Some("检测到外部分组修改，已暂停分组。请重启后核对。".into()),
+                ..Store::default()
+            };
+            return;
+        }
+        self.groups = current;
+        if let Err(e) = self.groups.sync(lib) {
+            self.groups = Store {
+                error: Some(format!("已暂停分组，重启后重试。{e}")),
+                ..Store::default()
+            };
+        }
     }
     pub(super) fn tile(&mut self, ui: &Ui, r: Rect, tile: &Tile<'_>, over: bool, selected: bool) {
         let p = ui.painter();
@@ -507,6 +602,135 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn grouping_follows_the_confirmed_destination_and_releases_old_paths() {
+        use crate::organize::{FileIdentity, Outcome};
+        fixture(|base| {
+            let dir = base.join("config");
+            let root = base.join("vault");
+            let sub = root.join("tools");
+            fs::create_dir(&dir).unwrap();
+            fs::create_dir_all(&sub).unwrap();
+            let items = ["A.lnk", "B.lnk", "C.lnk", "D.lnk"].map(|name| root.join(name));
+            for p in &items {
+                fs::write(p, b"shortcut").unwrap();
+            }
+            let [a, b, c, d] = &items;
+            fs::write(sub.join("A.lnk"), b"keep").unwrap();
+            let mut lib = Library::load(&dir, &root);
+            lib.tag_references(&items, "应用").unwrap();
+            let mut files = Files::default();
+            files.set_dir(&dir);
+            assert!(files.groups.merge(a, &items[1..]));
+            let Outcome::Moved(dest) = lib
+                .move_to_checked(a, &sub, &FileIdentity::read(a).unwrap())
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_ne!(dest, sub.join("A.lnk"));
+            // Simulate a restart before the UI receives the transfer result.
+            let mut lib = Library::load(&dir, &root);
+            files.sync_groups(&mut lib);
+            assert_eq!(Store::load(&dir).records[0].members[0], dest);
+            assert!(Library::load(&dir, &root).group_changes.is_empty());
+            fs::write(a, b"unrelated").unwrap();
+            lib.tag_references(std::slice::from_ref(a), "应用").unwrap();
+            let mut refs = lib.items.iter().collect();
+            let tiles = files.groups.fold(&mut refs);
+            assert_eq!(refs.len(), 2);
+            assert!(!tiles.contains_key(a));
+            assert_eq!(tiles.values().next().unwrap().children.len(), 4);
+            fs::remove_file(b).unwrap();
+            lib.reconcile(std::slice::from_ref(b)).unwrap();
+            lib.forget(c).unwrap();
+            files.sync_groups(&mut lib);
+            assert_eq!(Store::load(&dir).records[0].members, [dest, d.clone()]);
+            let outside = base.join("outside");
+            fs::create_dir(&outside).unwrap();
+            assert!(matches!(
+                lib.move_to_checked(d, &outside, &FileIdentity::read(d).unwrap())
+                    .unwrap(),
+                Outcome::Moved(_)
+            ));
+            files.sync_groups(&mut lib);
+            assert!(Store::load(&dir).records.is_empty());
+            assert_eq!(fs::read(a).unwrap(), b"unrelated");
+        });
+    }
+
+    #[test]
+    fn group_update_survives_locked_file_and_interrupted_acknowledgement() {
+        fixture(|dir| {
+            let mut lib = Library::load(dir, &dir.join("vault"));
+            let mut store = Store::load(dir);
+            let [a, b, c] = apps();
+            assert!(store.merge(&a.path, &[b.path]));
+            lib.group_changes
+                .push(Change::Move(a.path.clone(), c.path.clone()));
+            let original = fs::read(dir.join("groups.json")).unwrap();
+            store.path = Some(dir.join("blocked"));
+            fs::create_dir(dir.join("blocked")).unwrap();
+            assert!(store.sync(&mut lib).is_err());
+            assert_eq!(fs::read(dir.join("groups.json")).unwrap(), original);
+            let mut restart = Library::load(dir, &dir.join("vault"));
+            let mut store = Store::load(dir);
+            let snapshot = restart.group_changes.clone();
+            assert!(matches!(&snapshot[..], [Change::Snapshot { .. }]));
+            store.sync(&mut restart).unwrap();
+            assert_eq!(store.records[0].members[0], c.path);
+            restart.group_changes = snapshot;
+            store.sync(&mut restart).unwrap();
+            assert_eq!(store.records[0].members[0], c.path);
+            assert!(restart.group_changes.is_empty());
+        });
+    }
+
+    #[test]
+    fn external_edit_is_not_overwritten_from_a_stale_store() {
+        fixture(|dir| {
+            let mut lib = Library::load(dir, &dir.join("vault"));
+            let mut files = Files::default();
+            files.set_dir(dir);
+            let mut external = Store::load(dir);
+            let [a, b, c] = apps();
+            assert!(external.merge(&a.path, &[b.path]));
+            let original = fs::read(dir.join("groups.json")).unwrap();
+            lib.save_group_changes(vec![Change::Move(a.path, c.path.clone())])
+                .unwrap();
+            files.sync_groups(&mut lib);
+            assert!(files.groups.error.is_some());
+            assert_eq!(fs::read(dir.join("groups.json")).unwrap(), original);
+            let mut lib = Library::load(dir, &dir.join("vault"));
+            assert_eq!(lib.group_changes.len(), 1);
+            files.set_dir(dir);
+            files.sync_groups(&mut lib);
+            assert_eq!(Store::load(dir).records[0].members[0], c.path);
+        });
+    }
+
+    #[test]
+    fn rebased_group_keeps_children_and_respects_directory_boundaries() {
+        let before = vec![Record {
+            name: "工具".into(),
+            members: vec![r"D:\Tools\App.lnk".into(), r"D:\Tools2\B.exe".into()],
+        }];
+        let after = updated(
+            &before,
+            &[Change::Move(r"d:\tools".into(), r"D:\New".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            after[0].members,
+            [
+                PathBuf::from(r"D:\New\App.lnk"),
+                PathBuf::from(r"D:\Tools2\B.exe")
+            ]
+        );
+        let change = Change::Snapshot { before, after };
+        assert!(updated(&[], &[change]).is_err());
+    }
+
     #[test]
     fn malformed_input_and_non_app_rejected() {
         fixture(|dir| {

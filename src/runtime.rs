@@ -12,10 +12,10 @@ impl MetadataRefresh {
     // Always check the current viewport, and walk the rest at a bounded rate.
     // At most one read job can be in flight, even on an offline drive.
     fn start(&mut self, visible: &[PathBuf], items: &[Item]) {
-        if self.pending.is_some() || items.is_empty() {
+        if self.pending.is_some() || items.is_empty() && visible.is_empty() {
             return;
         }
-        let start = self.cursor % items.len();
+        let start = self.cursor % items.len().max(1);
         let n = items.len().min(64);
         let mut paths = visible.to_vec();
         paths.extend(
@@ -26,7 +26,7 @@ impl MetadataRefresh {
                 .take(n)
                 .map(|item| item.path.clone()),
         );
-        self.cursor = (start + n) % items.len();
+        self.cursor = (start + n) % items.len().max(1);
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending = Some(rx);
         std::thread::spawn(move || {
@@ -687,34 +687,42 @@ impl App {
         if self.search.poll() && self.view.search_results(&self.path) {
             self.refresh()
         }
-        if self.last_poll.elapsed().as_secs() >= 1 {
+        let periodic = self.last_poll.elapsed().as_secs() >= 1 && self.shot.is_none();
+        if periodic {
             self.last_poll = Instant::now();
-            if self.shot.is_none() {
-                self.watch_tick();
-                if self.show
-                    && self.transfer.is_none()
-                    && self.view != View::None
-                    && self.view != View::Calendar
-                    && !self.files.active()
-                {
-                    if self.folder().is_some() {
-                        self.refresh();
-                    } else {
-                        if let Some(stats) = self.metadata.poll() {
-                            let updated = update_metadata(&mut self.library.items, &stats);
-                            let results_updated = self.search.refresh_cached(&stats);
-                            if updated || results_updated {
-                                self.refresh();
-                            }
-                        }
-                        let items = if self.view == View::Search {
-                            &self.items
-                        } else {
-                            &self.library.items
-                        };
-                        self.metadata.start(&self.files.visible_paths, items);
-                    }
-                }
+            self.watch_tick();
+        }
+        let searching = self.view.search_results(&self.path);
+        if !(periodic || searching)
+            || !self.show
+            || self.transfer.is_some()
+            || matches!(self.view, View::None | View::Calendar)
+            || self.files.active()
+        {
+            return;
+        }
+        if self.folder().is_some() {
+            self.refresh();
+            return;
+        }
+        if let Some(stats) = self.metadata.poll() {
+            let updated = update_metadata(&mut self.library.items, &stats);
+            let results_updated = self.search.refresh_cached(&stats);
+            if updated || results_updated {
+                self.refresh();
+            }
+        }
+        if !searching {
+            self.metadata
+                .start(&self.files.visible_paths, &self.library.items);
+        } else if self.metadata.pending.is_none() {
+            if periodic {
+                let mut paths = self.search.pending().to_vec();
+                paths.extend(self.files.visible_paths.iter().cloned());
+                paths.extend(self.search.retry_paths());
+                self.metadata.start(&paths, &self.items);
+            } else if !self.search.pending().is_empty() {
+                self.metadata.start(self.search.pending(), &[]);
             }
         }
     }
@@ -1311,6 +1319,27 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_metadata_can_validate_candidates_without_any_visible_rows() {
+        library::tests::fixture(|dir| {
+            let candidate = dir.join("first.txt");
+            let mut work = MetadataRefresh::default();
+            work.start(&[], &[]);
+            assert!(work.pending.is_none());
+            work.start(std::slice::from_ref(&candidate), &[]);
+            let stats = work
+                .pending
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(
+                stats[&candidate].as_ref().unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        });
+    }
 
     #[test]
     fn background_metadata_checks_visible_paths_on_both_sides_of_500() {

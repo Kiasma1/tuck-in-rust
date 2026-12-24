@@ -43,7 +43,7 @@ fn bench_search() {
                         ["pdf", "docx", "txt", "jpg", "psd", "rs", "zip", "flac"][e % 8]
                     )
                 };
-                // Only materialise potential winners. Keep all filesystem probes in the timed call.
+                // Materialise sample winners only. Timing excludes background metadata checks.
                 if id < 300 || id % 21171 == 0 || id == 279461 {
                     fs::create_dir_all(&path).unwrap();
                     fs::write(path.join(&name), []).unwrap();

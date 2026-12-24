@@ -26,6 +26,8 @@ const ENTRY_LIMIT: u64 = 3 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) enum Kind {
+    // Reuse the same slot, but reject previews saved before EXIF was applied.
+    #[serde(rename = "OrientedPhoto")]
     Photo,
     Web,
 }
@@ -530,6 +532,33 @@ mod tests {
             assert_eq!(image.pixels, expected.pixels);
             assert!(restarted.load(&web, Kind::Web, web_stamp).is_none());
             assert!(restarted.load(&photo, Kind::Web, photo_stamp).is_none());
+        });
+    }
+
+    #[test]
+    fn legacy_photo_cache_misses_even_with_a_valid_png_and_matching_stamp() {
+        crate::library::tests::fixture(|dir| {
+            let source = dir.join("portrait.jpg");
+            fs::write(&source, b"photo").unwrap();
+            let stamp = Stamp::read(&source).unwrap();
+            let cache = DiskCache::new(dir.join("cache"));
+            let photo = Decoded::Pixels(ColorImage::new([2, 3], Color32::WHITE), 1);
+            cache.store(&source, Kind::Photo, stamp, &photo);
+            let slot = cache.slot(&source, Kind::Photo);
+            let bytes = fs::read(&slot).unwrap();
+            let mut payload = bytes.as_slice();
+            let header = read_header(&mut payload).unwrap();
+            let mut old: serde_json::Value = serde_json::from_slice(&header).unwrap();
+            old["kind"] = "Photo".into();
+            let header = serde_json::to_vec(&old).unwrap();
+            let mut legacy = MAGIC.to_vec();
+            legacy.extend((header.len() as u32).to_le_bytes());
+            legacy.extend(header);
+            legacy.extend_from_slice(payload);
+            fs::write(&slot, legacy).unwrap();
+            assert!(cache.load(&source, Kind::Photo, stamp).is_none());
+            cache.store(&source, Kind::Photo, stamp, &photo);
+            assert!(cache.load(&source, Kind::Photo, stamp).is_some());
         });
     }
 

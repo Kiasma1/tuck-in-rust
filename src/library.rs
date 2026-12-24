@@ -605,7 +605,7 @@ pub(crate) fn same_or_child(path: &Path, parent: &Path) -> bool {
 
 /// Keep the spelling of child components when a parent was selected by
 /// another spelling (e.g. a mapping with a differently capitalized name).
-fn relative_to<'a>(path: &'a Path, parent: &Path) -> Option<&'a Path> {
+pub(crate) fn relative_to<'a>(path: &'a Path, parent: &Path) -> Option<&'a Path> {
     if let Ok(suffix) = path.strip_prefix(parent) {
         return Some(suffix);
     }
@@ -765,6 +765,8 @@ pub struct Library {
     pending: Option<PendingTransfer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     shell_pending: Vec<(PathBuf, FileId)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) group_changes: Vec<crate::files::groups::Change>,
     #[serde(skip)]
     sandbox: bool,
     #[serde(skip)]
@@ -847,6 +849,7 @@ impl Library {
             vaults: HashMap::new(),
             pending: None,
             shell_pending: vec![],
+            group_changes: vec![],
             sandbox,
             color_lookup: Default::default(),
             files_may_have_changed: false,
@@ -874,7 +877,7 @@ impl Library {
         }
     }
 
-    fn data_root(&self) -> PathBuf {
+    pub(crate) fn data_root(&self) -> PathBuf {
         resolved_guard(self.config.parent().unwrap_or(&self.config))
     }
 
@@ -1198,6 +1201,9 @@ impl Library {
         original: &FileIdentity,
         kind: TransferKind,
     ) -> Result<Outcome, String> {
+        if let Some(message) = self.load_error() {
+            return Err(message.to_owned());
+        }
         let resolved = resolved_guard(&dest);
         if self.protects_data(&resolved, &self.data_root()) {
             return Err("不能将项目放入应用配置目录".into());
@@ -1284,6 +1290,22 @@ impl Library {
             ..
         } = plan;
         self.relocate_file_colors((!plan.is_copy()).then_some(src), dest);
+        if *directory || crate::preview::app(src) {
+            use crate::files::groups::Change;
+            let change = match &plan.kind {
+                TransferKind::Relocate {
+                    action: Relocation::OutsideVault,
+                } => Change::Remove(src.clone()),
+                TransferKind::Relocate {
+                    action: Relocation::Restore,
+                } if !*directory => Change::Remove(src.clone()),
+                TransferKind::Collect { copy: true, .. } if *directory => {
+                    Change::Remove(dest.clone())
+                }
+                _ => Change::Move(src.clone(), dest.clone()),
+            };
+            self.group_changes.push(change);
+        }
         let (tag, copy) = match &plan.kind {
             TransferKind::Collect { tag, copy } => (tag, *copy),
             TransferKind::Relocate { action } => {
@@ -1477,6 +1499,13 @@ impl Library {
         next.save()?;
         *self = next;
         Ok(())
+    }
+
+    pub(crate) fn save_group_changes(
+        &mut self,
+        changes: Vec<crate::files::groups::Change>,
+    ) -> Result<(), String> {
+        self.edit(|lib| lib.group_changes = changes)
     }
 
     pub(crate) fn add_mapping(&mut self, path: PathBuf) -> Result<(), String> {
@@ -1741,6 +1770,10 @@ impl Library {
         {
             self.edit(|lib| {
                 lib.shell_pending.clear();
+                lib.group_changes.extend(
+                    gone.iter()
+                        .map(|path| crate::files::groups::Change::Remove((**path).clone())),
+                );
                 lib.color_lookup.take();
                 lib.items.retain(|i| keep(&i.path));
                 lib.origins.retain(|p, _| keep(p));
@@ -1754,7 +1787,13 @@ impl Library {
         if !self.has_record(path) {
             return Err("找不到收纳记录".into());
         }
-        self.edit(|lib| lib.forget_record(path))
+        self.edit(|lib| {
+            lib.forget_record(path);
+            if crate::preview::app(path) {
+                lib.group_changes
+                    .push(crate::files::groups::Change::Remove(path.to_owned()));
+            }
+        })
     }
 
     #[cfg(test)]

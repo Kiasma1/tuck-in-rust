@@ -482,6 +482,7 @@ fn main() -> eframe::Result {
             let calendar = calendar::Calendar::load(&dir);
             let mut files = files::Files::default();
             files.set_dir(&dir);
+            files.sync_groups(&mut library);
             let mut info = library.load_error().map(|s| (s.to_owned(), Instant::now()));
             if dir.join(UNSAVED_PREFS).is_file() && info.is_none() {
                 info = Some((
@@ -795,29 +796,8 @@ impl App {
             View::Search => {
                 self.search
                     .ensure_current(self.sandbox.then_some(self.dir.as_path()), &lib.mappings);
-                let filter = self.files.search_filter();
-                let accepts = search::matcher(&self.query, filter);
-                let mut v: Vec<_> = lib
-                    .items
-                    .iter()
-                    .filter(|i| accepts(i))
-                    .take(300)
-                    .cloned()
-                    .collect();
-                if v.len() == 300 {
-                    self.items = v;
-                    return;
-                }
-                let mut seen: std::collections::HashSet<_> =
-                    v.iter().map(|it| it.path.clone()).collect();
-                v.extend(
-                    self.search
-                        .query(&self.query, filter)
-                        .into_iter()
-                        .filter(|it| seen.insert(it.path.clone()))
-                        .take(300 - v.len()),
-                );
-                v
+                self.search
+                    .results(&lib.items, &self.query, self.files.search_filter())
             }
             View::All => lib.items.clone(),
             View::Untagged => lib
@@ -1027,7 +1007,9 @@ impl App {
             }
         } else {
             let title = self.title();
-            let status = if self.search.busy() {
+            let status = if !self.search.pending().is_empty() {
+                "正在核对搜索结果…".into()
+            } else if self.search.busy() {
                 t("searchIndexing")
             } else {
                 let mut label = t("searchIndexed").replace("{n}", &self.search.len().to_string());

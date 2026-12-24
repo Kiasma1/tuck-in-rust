@@ -31,6 +31,7 @@ enum Decoded {
     Pixels(ColorImage, u32),
     Ready(Content),
     WebMiss,
+    Retry,
 }
 const WEB_LIMIT: u64 = 4 << 20;
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
@@ -239,7 +240,7 @@ fn load_preview(
             if size > WEB_LIMIT {
                 None
             } else if matches!(lane, Lane::Web) {
-                webpage(&key.path, true, cancelled)
+                webpage(&key.path, true, cancelled).or(Some(Decoded::Retry))
             } else {
                 Some(Decoded::WebMiss)
             }
@@ -263,7 +264,7 @@ pub struct Cache {
     requests: HashMap<Key, Demand>,
     loaded: HashMap<Key, (u64, Content)>,
     web_misses: HashSet<Key>,
-    web_retry: HashMap<Key, (Instant, Duration)>,
+    retry: HashMap<Key, (Instant, Duration)>,
     keep: HashSet<Key>,
     stamps: HashMap<Key, Option<Stamp>>,
     monitor: Option<SourceMonitor>,
@@ -390,7 +391,7 @@ impl Cache {
             requests: HashMap::new(),
             loaded: HashMap::new(),
             web_misses: HashSet::new(),
-            web_retry: HashMap::new(),
+            retry: HashMap::new(),
             keep: HashSet::new(),
             stamps: HashMap::new(),
             monitor: None,
@@ -421,7 +422,7 @@ impl Cache {
         self.revision += 1;
         self.loaded.clear();
         self.web_misses.clear();
-        self.web_retry.clear();
+        self.retry.clear();
         self.stamps.clear();
         self.requests.clear();
         self.keep.clear();
@@ -465,7 +466,7 @@ impl Cache {
             }
             // Keep the fallback visible until the replacement is ready.
             if self.loaded.contains_key(key) {
-                let Some(&(deadline, _)) = self.web_retry.get(key) else {
+                let Some(&(deadline, _)) = self.retry.get(key) else {
                     return false;
                 };
                 if demand.priority == Priority::Nearby {
@@ -529,7 +530,7 @@ impl Cache {
         for key in victims {
             self.loaded.remove(&key);
             self.stamps.remove(&key);
-            self.web_retry.remove(&key);
+            self.retry.remove(&key);
         }
     }
 
@@ -555,7 +556,7 @@ impl Cache {
                         self.stamps.retain(|candidate, version| {
                             if candidate.path == key.path && *version == old {
                                 self.loaded.remove(candidate);
-                                self.web_retry.remove(candidate);
+                                self.retry.remove(candidate);
                                 return false;
                             }
                             true
@@ -576,30 +577,28 @@ impl Cache {
             let Some(data) = data.filter(|_| accept && key.revision == self.revision) else {
                 continue;
             };
+            let retry = matches!(data, Decoded::Retry);
             let content = match data {
                 Decoded::WebMiss => {
                     self.web_misses.insert(key);
                     ctx.request_repaint();
                     continue;
                 }
+                Decoded::Retry => Content::Other,
                 Decoded::Pixels(p, n) => Content::Picture(
                     ctx.load_texture("file-preview", p, TextureOptions::LINEAR),
                     n,
                 ),
                 Decoded::Ready(c) => c,
             };
-            if matches!(key.render, Render::Web | Render::WebZoom) {
-                self.web_misses.remove(&key);
-                let previous = self.web_retry.remove(&key);
-                if matches!(content, Content::Other)
-                    && stamp.map_or(key.size, Stamp::size) <= WEB_LIMIT
-                {
-                    let delay = previous
-                        .map_or(Duration::from_secs(3), |(_, delay)| delay * 4)
-                        .min(Duration::from_secs(60));
-                    self.web_retry
-                        .insert(key.clone(), (Instant::now() + delay, delay));
-                }
+            self.web_misses.remove(&key);
+            let previous = self.retry.remove(&key);
+            if retry {
+                let delay = previous
+                    .map_or(Duration::from_secs(3), |(_, delay)| delay * 4)
+                    .min(Duration::from_secs(60));
+                self.retry
+                    .insert(key.clone(), (Instant::now() + delay, delay));
             }
             if !self.loaded.contains_key(&key) {
                 let bucket = key.render.bucket();
@@ -942,7 +941,7 @@ fn capture_web(
             start.elapsed(),
             fs::metadata(&out).map(|f| f.len())
         );
-        read_raster(BufReader::new(File::open(out).ok()?))
+        read_raster(BufReader::new(File::open(out).ok()?), true).ok()
     })();
     if fs::canonicalize(&root).ok().as_ref() == Some(&real)
         && real.parent() == fs::canonicalize(&base).ok().as_deref()
@@ -996,6 +995,28 @@ fn is_text(suffix: &str) -> bool {
             | "rt"
     )
 }
+
+// Truncated streams and invalid data cannot improve without a source change.
+// Access and sharing errors, however, can resolve with the exact same stamp.
+fn read_failure(e: std::io::Error) -> Option<Decoded> {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        InvalidInput | InvalidData | UnexpectedEof | Unsupported | IsADirectory | NotADirectory => {
+            None
+        }
+        _ => Some(Decoded::Retry),
+    }
+}
+
+// A native renderer or package reader can fail without an I/O error code.
+// Only retry if the source itself is inaccessible, never for a missing codec.
+fn probe_failure(path: &Path) -> Option<Decoded> {
+    File::open(path)
+        .and_then(|mut file| file.read(&mut [0]))
+        .err()
+        .and_then(read_failure)
+}
+
 fn decode(key: &Key, size: u64) -> Option<Decoded> {
     let path = &key.path;
     let big = matches!(key.render, Render::Full(_));
@@ -1014,8 +1035,10 @@ fn decode(key: &Key, size: u64) -> Option<Decoded> {
         "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "tif" | "tiff" | "ico"
             if size <= 64 * 1024 * 1024 =>
         {
-            let file = BufReader::new(File::open(path).ok()?);
-            return raster(file, big, 1);
+            return match File::open(path) {
+                Ok(file) => raster(BufReader::new(file), big, 1),
+                Err(e) => read_failure(e),
+            };
         }
         #[cfg(windows)]
         "pdf" if size <= 128 * 1024 * 1024 => {
@@ -1028,16 +1051,19 @@ fn decode(key: &Key, size: u64) -> Option<Decoded> {
                 },
                 big,
             )
+            .or_else(|| probe_failure(path));
         }
-        "docx" | "xlsx" | "pptx" | "zip" if size <= 48 * 1024 * 1024 => office(path, &suffix, big)?,
+        "docx" | "xlsx" | "pptx" | "zip" if size <= 48 * 1024 * 1024 => {
+            return office(path, &suffix, big)
+                .map(Decoded::Ready)
+                .or_else(|| probe_failure(path));
+        }
         _ if is_text(&suffix) => {
             let mut buf = Vec::new();
             let cap = if big { 256 * 1024 } else { 2048 };
-            File::open(path)
-                .ok()?
-                .take(cap)
-                .read_to_end(&mut buf)
-                .ok()?;
+            if let Err(e) = File::open(path).and_then(|f| f.take(cap).read_to_end(&mut buf)) {
+                return read_failure(e);
+            }
             let mut s = plain(&buf);
             if suffix == "csv" || suffix == "tsv" {
                 let sep = if suffix == "tsv" { '\t' } else { ',' };
@@ -1051,7 +1077,18 @@ fn decode(key: &Key, size: u64) -> Option<Decoded> {
         }
         #[cfg(windows)]
         _ if shell_thumbnail(&suffix) || app(path) => {
-            return native::shell(path, app(path), big).map(|p| Decoded::Pixels(p, 1));
+            return native::shell(path, app(path), big)
+                .map(|p| Decoded::Pixels(p, 1))
+                .or_else(|| {
+                    if matches!(
+                        suffix.as_str(),
+                        "heic" | "avif" | "svg" | "doc" | "xls" | "ppt"
+                    ) {
+                        probe_failure(path)
+                    } else {
+                        None
+                    }
+                });
         }
         _ => return None,
     };
@@ -1123,26 +1160,50 @@ fn raster<R: std::io::BufRead + std::io::Seek>(
     big: bool,
     pages: u32,
 ) -> Option<Decoded> {
-    Some(raster_pixels(read_raster(stream)?, big, pages))
+    match read_raster(stream, big) {
+        Ok(image) => Some(raster_pixels(image, big, pages)),
+        Err(image::ImageError::IoError(e)) => read_failure(e),
+        Err(_) => None, // Invalid, unsupported or beyond the pixel budget.
+    }
 }
 
-fn read_raster<R: std::io::BufRead + std::io::Seek>(stream: R) -> Option<image::DynamicImage> {
-    let mut reader = image::ImageReader::new(stream).with_guessed_format().ok()?;
+fn read_raster<R: std::io::BufRead + std::io::Seek>(
+    stream: R,
+    big: bool,
+) -> image::ImageResult<image::DynamicImage> {
+    use image::{metadata::Orientation, ImageDecoder};
+
+    let mut reader = image::ImageReader::new(stream).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(12288);
     limits.max_image_height = Some(12288);
     limits.max_alloc = Some(128 << 20);
-    reader.limits(limits);
-    reader.decode().ok()
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    // Match ImageReader::decode's output allocation check when using the decoder directly.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    if orientation != Orientation::NoTransforms {
+        // Quarter turns allocate a second buffer. Rotate only at preview size.
+        img = fit_raster(img, big);
+        img.apply_orientation(orientation);
+    }
+    Ok(img)
+}
+
+fn fit_raster(img: image::DynamicImage, big: bool) -> image::DynamicImage {
+    let edge = if big { 1800 } else { 320 };
+    if img.width().max(img.height()) > edge {
+        img.thumbnail(edge, edge)
+    } else {
+        img
+    }
 }
 
 fn raster_pixels(img: image::DynamicImage, big: bool, pages: u32) -> Decoded {
-    let edge = if big { 1800 } else { 320 };
-    let buf = if img.width().max(img.height()) > edge {
-        img.thumbnail(edge, edge).to_rgba8()
-    } else {
-        img.into_rgba8()
-    };
+    let buf = fit_raster(img, big).into_rgba8();
     Decoded::Pixels(
         ColorImage::from_rgba_unmultiplied(
             [buf.width() as usize, buf.height() as usize],
@@ -1257,6 +1318,12 @@ fn xml_rows(xml: &str, table: &[String], names: bool, max_rows: usize) -> Vec<Ve
                 }
                 if matches!(e, Event::Empty(_)) {
                     column += 1;
+                }
+            }
+            // Phonetic guides have their own <t> runs, separate from the cell's value.
+            Event::Start(t) if t.local_name().as_ref() == b"rPh" => {
+                if reader.read_to_end(t.name()).is_err() {
+                    break;
                 }
             }
             Event::Start(t) => read = matches!(t.local_name().as_ref(), b"v" | b"t"),
@@ -1525,6 +1592,7 @@ pub mod media {
         }
     }
 
+    #[derive(Default)]
     pub struct FrameData {
         pub playing: bool,
         pub position: i64,
@@ -1547,52 +1615,66 @@ pub mod media {
             let (tx, frames) = mpsc::sync_channel(1);
             let ctx = ctx.clone();
             std::thread::spawn(move || unsafe {
-                if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-                    ctx.request_repaint();
-                    return;
+                if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+                    if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() {
+                        let _ = play(&ctx, &path, video, rx, &tx);
+                        let _ = MFShutdown();
+                    }
+                    CoUninitialize();
                 }
-                if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() {
-                    let _ = play(&ctx, &path, video, rx, tx);
-                    let _ = MFShutdown();
-                }
-                CoUninitialize();
+                // The UI must already see the disconnect when the final repaint runs.
+                drop(tx);
                 ctx.request_repaint();
             });
             Self {
                 cmd,
                 frames,
-                data: FrameData {
-                    playing: false,
-                    position: 0,
-                    duration: 0,
-                    failed: false,
-                    video_issue: None,
-                    image: None,
-                },
+                data: FrameData::default(),
                 picture: None,
             }
         }
         pub fn poll(&mut self, ctx: &Context) {
-            match self.frames.try_recv() {
-                Ok(mut data) => {
-                    if data.video_issue.is_some() {
+            if self.data.failed {
+                return;
+            }
+            // One buffered frame can precede a disconnect. Check behind it
+            // without letting a fast producer monopolize the UI.
+            for _ in 0..2 {
+                let mut data = match self.frames.try_recv() {
+                    Ok(data) => data,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.cmd.0.lock().unwrap().clear();
                         self.picture = None;
-                    } else if let Some(i) = data.image.take() {
-                        if let Some(texture) = &mut self.picture {
-                            texture.set(i, TextureOptions::LINEAR)
-                        } else {
-                            self.picture =
-                                Some(ctx.load_texture("video", i, TextureOptions::LINEAR))
-                        }
+                        self.data = FrameData {
+                            failed: true,
+                            ..FrameData::default()
+                        };
+                        break;
                     }
-                    self.data = data;
+                };
+                if data.video_issue.is_some() {
+                    self.picture = None;
+                } else if let Some(i) = data.image.take() {
+                    if let Some(texture) = &mut self.picture {
+                        texture.set(i, TextureOptions::LINEAR)
+                    } else {
+                        self.picture = Some(ctx.load_texture("video", i, TextureOptions::LINEAR))
+                    }
                 }
-                Err(TryRecvError::Disconnected) => self.data.failed = true,
-                _ => (),
+                self.data = data;
             }
         }
+        pub fn toggle(&mut self, restart: impl FnOnce() -> Self) {
+            if self.data.failed {
+                *self = restart();
+            }
+            self.send(Cmd::Toggle);
+        }
         pub fn send(&self, c: Cmd) {
-            self.cmd.push(c);
+            if !self.data.failed {
+                self.cmd.push(c);
+            }
         }
     }
     struct Guard(MediaPlayer);
@@ -1627,7 +1709,7 @@ pub mod media {
         path: &Path,
         video: bool,
         rx: std::sync::Weak<Commands>,
-        out: SyncSender<FrameData>,
+        out: &SyncSender<FrameData>,
     ) -> windows::core::Result<()> {
         let wide = HSTRING::from(path.as_os_str());
         let file = StorageFile::GetFileFromPathAsync(&wide)?.join()?;
@@ -1843,6 +1925,48 @@ pub mod media {
         assert_eq!(issue, Some(VideoIssue::Decode));
         assert!(video_frame(&mut stream, &mut issue, Ok(()), |_| panic!()).is_none());
         assert_eq!(issue, Some(VideoIssue::Decode));
+    }
+
+    #[test]
+    fn playback_disconnect_clears_buffered_video_and_restarts_only_on_click() {
+        let ctx = Context::default();
+        let player = |frames| Playback {
+            cmd: Arc::default(),
+            frames,
+            data: FrameData::default(),
+            picture: None,
+        };
+        let (tx, frames) = mpsc::sync_channel(1);
+        let mut media = player(frames);
+        media.toggle(|| panic!("live player must be reused"));
+        media.send(Cmd::Seek(0.75));
+        tx.send(FrameData {
+            image: Some(ColorImage::new([1, 1], egui::Color32::WHITE)),
+            playing: true,
+            position: 750,
+            duration: 1000,
+            ..FrameData::default()
+        })
+        .unwrap();
+        drop(tx);
+        media.poll(&ctx);
+        assert!(media.data.failed && !media.data.playing);
+        assert!(media.picture.is_none() && media.data.image.is_none());
+        assert_eq!((media.data.position, media.data.duration), (0, 0));
+        media.send(Cmd::Seek(0.5));
+        assert_eq!(media.cmd.pop(), None);
+
+        let (next, frames) = mpsc::sync_channel(1);
+        media.toggle(|| player(frames));
+        assert_eq!(media.cmd.pop(), Some(Cmd::Toggle));
+        assert_eq!(media.cmd.pop(), None);
+        next.send(FrameData {
+            playing: true,
+            ..FrameData::default()
+        })
+        .unwrap();
+        media.poll(&ctx);
+        assert!(media.data.playing && !media.data.failed);
     }
 
     #[test]
@@ -2723,6 +2847,62 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_orientation_rotates_and_mirrors_both_preview_sizes() {
+        use image::{codecs::jpeg::JpegEncoder, ImageEncoder};
+
+        let source = image::RgbImage::from_fn(640, 320, |x, y| {
+            let shade = match (x < 320, y < 160) {
+                (true, true) => 20,
+                (false, true) => 80,
+                (true, false) => 160,
+                (false, false) => 230,
+            };
+            image::Rgb([shade; 3])
+        });
+        // Little-endian TIFF with a single orientation entry (0x0112).
+        let mut exif = *b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\0\0\0\0\0\0\0\0";
+        for (n, corner) in [20, 80, 230, 160, 20, 160, 230, 80, 20]
+            .into_iter()
+            .enumerate()
+        {
+            let tag = (n + 1) as u8; // 9 is invalid and should leave the image upright.
+            exif[18] = tag;
+            let mut bytes = Vec::new();
+            let mut encoder = JpegEncoder::new(&mut bytes);
+            encoder.set_exif_metadata(exif.to_vec()).unwrap();
+            encoder.encode_image(&source).unwrap();
+            for big in [true, false] {
+                let img = read_raster(Cursor::new(&bytes), big).unwrap();
+                let Decoded::Pixels(pixels, 1) = raster_pixels(img, big, 1) else {
+                    panic!("missing JPEG preview");
+                };
+                let mut size = if big { [640, 320] } else { [320, 160] };
+                if (5..=8).contains(&tag) {
+                    size.swap(0, 1);
+                }
+                assert_eq!(pixels.size, size, "orientation {tag}");
+                assert!(
+                    pixels.pixels[0].r().abs_diff(corner) <= 5,
+                    "orientation {tag}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn orientation_reader_still_rejects_excessive_dimensions() {
+        let mut data = Cursor::new(Vec::new());
+        image::RgbImage::new(12289, 1)
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        data.set_position(0);
+        assert!(matches!(
+            read_raster(data, false),
+            Err(image::ImageError::Limits(_))
+        ));
+    }
+
+    #[test]
     fn spreadsheet_gaps() {
         let rows = xml_rows(
             r#"<row><c r="A1" t="s"><v>0</v></c><c r="C1"><v>5</v></c></row>"#,
@@ -2869,6 +3049,95 @@ mod tests {
         });
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn locked_sources_retry_only_when_visible_and_recover_without_a_file_change() {
+        use std::os::windows::fs::OpenOptionsExt;
+        crate::library::tests::fixture(|dir| {
+            let ctx = Context::default();
+            let (mut cache, tx) = Cache::channel();
+            for (suffix, page) in [
+                ("csv", None),
+                ("txt", Some(0)),
+                ("png", None),
+                ("png", Some(0)),
+                ("pdf", None),
+            ] {
+                let file = dir.join(format!("locked-{page:?}.{suffix}"));
+                if suffix == "png" {
+                    image::RgbImage::new(4, 3).save(&file).unwrap();
+                } else {
+                    std::fs::write(&file, b"one,two").unwrap();
+                }
+                let item = Item::from_path(&file);
+                let key = cache.key(&item, page.map_or(Render::Card, Render::Full));
+                let lock = File::options()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&file)
+                    .unwrap();
+                cache.get(&item, page);
+                cache.finish_frame(&ctx);
+                let load = || {
+                    let (data, stamp, _) = load_preview(&key, None, Lane::QuickLook, &|| false);
+                    tx.send((key.clone(), data, stamp)).unwrap();
+                };
+                load();
+                cache.poll(&ctx);
+                assert_eq!(cache.retry[&key].1.as_secs(), 3, "{suffix}");
+                cache.get(&item, page);
+                cache.finish_frame(&ctx);
+                assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+
+                drop(lock);
+                assert_eq!(item.modified, Item::from_path(&file).modified);
+                cache.retry.get_mut(&key).unwrap().0 = Instant::now();
+                cache.request(&item, page, Priority::Nearby);
+                cache.finish_frame(&ctx);
+                assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+                cache.get(&item, page);
+                cache.finish_frame(&ctx);
+                assert!(cache.scheduler.0.lock().unwrap().wanted.contains(&key));
+                load();
+                cache.poll(&ctx);
+                assert!(!cache.retry.contains_key(&key));
+                assert!(match (suffix, &cache.loaded[&key].1) {
+                    ("csv", Content::Sheet(rows)) => rows[0][1] == "two",
+                    ("txt", Content::Text(text)) => text == "one,two",
+                    ("png", Content::Picture(tex, _)) => tex.size() == [4, 3],
+                    // Once unlocked, this deliberately malformed PDF stops retrying.
+                    ("pdf", Content::Other) => true,
+                    _ => false,
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn unsupported_truncated_and_oversize_sources_do_not_retry() {
+        let (cache, _) = Cache::channel();
+        for (name, size, render) in [
+            ("file.unknown", 1, Render::Card),
+            ("file.pdf", (128 << 20) + 1, Render::Full(0)),
+            ("file.gif", (64 << 20) + 1, Render::Card),
+            ("file.xlsx", (48 << 20) + 1, Render::Card),
+            ("file.html", WEB_LIMIT + 1, Render::Web),
+        ] {
+            let item = Item {
+                path: PathBuf::from(name),
+                size,
+                ..Item::default()
+            };
+            let key = cache.key(&item, render);
+            assert!(matches!(
+                load_preview(&key, None, Lane::Web, &|| false).0,
+                Some(Decoded::Ready(Content::Other))
+            ));
+        }
+        assert!(raster(Cursor::new(b"invalid"), false, 1).is_none());
+        assert!(read_failure(std::io::ErrorKind::UnexpectedEof.into()).is_none());
+    }
+
     #[test]
     fn web_retries_transient_errors_only_while_visible_and_preserves_fallback() {
         let ctx = Context::default();
@@ -2886,20 +3155,19 @@ mod tests {
             .unwrap();
             cache.poll(&ctx);
         }
-        assert!(cache.web_retry.is_empty(), "oversize or confirmed blank");
+        assert!(cache.retry.is_empty(), "oversize or confirmed blank");
         let item = &items[2];
         let key = cache.key(item, Render::Web);
         cache.get(item, None);
         cache.finish_frame(&ctx);
         for seconds in [3, 12, 48, 60, 60] {
-            tx.send((key.clone(), Some(Decoded::Ready(Content::Other)), None))
-                .unwrap();
+            tx.send((key.clone(), Some(Decoded::Retry), None)).unwrap();
             cache.poll(&ctx);
-            assert_eq!(cache.web_retry[&key].1.as_secs(), seconds);
+            assert_eq!(cache.retry[&key].1.as_secs(), seconds);
             cache.get(item, None);
             cache.finish_frame(&ctx);
             assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
-            cache.web_retry.get_mut(&key).unwrap().0 = Instant::now();
+            cache.retry.get_mut(&key).unwrap().0 = Instant::now();
             cache.request(item, None, Priority::Nearby);
             cache.finish_frame(&ctx);
             assert!(!cache.scheduler.0.lock().unwrap().wanted.contains(&key));
@@ -2912,7 +3180,7 @@ mod tests {
         tx.send((key, Some(Decoded::Pixels(image, 1)), None))
             .unwrap();
         cache.poll(&ctx);
-        assert!(cache.web_retry.is_empty());
+        assert!(cache.retry.is_empty());
         assert!(matches!(cache.get(item, None), Some(Content::Picture(..))));
     }
 

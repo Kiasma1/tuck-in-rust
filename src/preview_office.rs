@@ -205,6 +205,43 @@ mod tests {
     }
 
     #[test]
+    fn shared_and_inline_excel_strings_keep_rich_text_without_phonetic_guides() {
+        fixture(|base| {
+            let path = package(
+                base,
+                &[
+                    (
+                        "xl/sharedStrings.xml",
+                        r#"<sst>
+                            <si><t>東京</t><rPh sb="0" eb="2"><t>とうきょう</t></rPh></si>
+                            <si><r><t>大</t></r><r><t>阪</t></r><rPh><t>おおさか</t></rPh></si>
+                            <si><t>末尾</t></si>
+                        </sst>"#,
+                    ),
+                    (
+                        "xl/worksheets/sheet1.xml",
+                        r#"<row xmlns:x="urn:x">
+                            <c t="s"><v>0</v></c>
+                            <c t="s"><v>1</v></c>
+                            <c t="inlineStr"><is>
+                                <r><t>京都</t></r><r><t>&amp;神戸</t></r>
+                                <x:rPh><x:t>きょうと</x:t></x:rPh><rPh><t>こうべ</t></rPh>
+                            </is></c>
+                            <c t="s"><v>2</v></c>
+                        </row>"#,
+                    ),
+                ],
+            );
+            for big in [true, false] {
+                let Some(Content::Sheet(rows)) = office(&path, "xlsx", big) else {
+                    panic!("missing worksheet preview");
+                };
+                assert_eq!(rows[0], ["東京", "大阪", "京都&神戸", "末尾"]);
+            }
+        });
+    }
+
+    #[test]
     fn workbook_follows_first_visible_sheet_instead_of_first_file() {
         fixture(|base| {
             let path = package(
