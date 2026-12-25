@@ -544,11 +544,11 @@ impl Sheet {
             if button_activated(&resp) {
                 ui.memory_mut(|m| m.toggle_popup(id));
             }
-            egui::popup_below_widget(
+            crate::scene::popup_below_widget(
                 ui,
                 id,
                 &resp,
-                egui::PopupCloseBehavior::CloseOnClick,
+                crate::scene::PopupCloseBehavior::CloseOnClick,
                 |ui| {
                     ui.set_min_width(popup.width() - 16.);
                     ui.selectable_value(&mut self.tag, None, "按文件类型自动分类");

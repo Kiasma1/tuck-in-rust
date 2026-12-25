@@ -852,12 +852,6 @@ mod tests {
                 destination: None,
             };
             let ctx = Context::default();
-            let mut fonts = FontDefinitions::default();
-            fonts.families.insert(
-                FontFamily::Name("bold".into()),
-                fonts.families[&FontFamily::Proportional].clone(),
-            );
-            ctx.set_fonts(fonts);
             let bounds = rect(0., 0., 800., 600.);
             let cursor = pos2(561., 512.);
             let frame = |events| {

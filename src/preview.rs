@@ -7,7 +7,7 @@ mod disk;
 use disk::{DiskCache, Kind, Stamp};
 
 use crate::library::Item;
-use egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use crate::scene::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
@@ -1589,10 +1589,7 @@ mod native {
                     b[3] = 255;
                 }
             }
-            Some(ColorImage::from_rgba_premultiplied(
-                [w as usize, h as usize],
-                &buf,
-            ))
+            Some(ColorImage::from_device_rgba([w as usize, h as usize], &buf))
         }
     }
 }
@@ -1727,7 +1724,7 @@ pub mod media {
                 let row = (if bottom_up { h - 1 - y } else { y }) * pitch;
                 for x in (0..w).step_by(step) {
                     let i = row + x * 4;
-                    out.push(egui::Color32::from_rgb(
+                    out.push(crate::scene::Color32::from_rgb(
                         pixels[i + 2],
                         pixels[i + 1],
                         pixels[i],
@@ -2124,7 +2121,7 @@ pub mod media {
         ] {
             tx.send(FrameData {
                 reset_picture: seek,
-                image: picture.then(|| ColorImage::new([1, 1], egui::Color32::WHITE)),
+                image: picture.then(|| ColorImage::new([1, 1], crate::scene::Color32::WHITE)),
                 position,
                 duration: 1000,
                 ..FrameData::default()
@@ -2170,7 +2167,7 @@ pub mod media {
         media.toggle(|| panic!("live player must be reused"));
         media.send(Cmd::Seek(0.75));
         tx.send(FrameData {
-            image: Some(ColorImage::new([1, 1], egui::Color32::WHITE)),
+            image: Some(ColorImage::new([1, 1], crate::scene::Color32::WHITE)),
             playing: true,
             position: 750,
             duration: 1000,
@@ -2224,7 +2221,7 @@ pub mod media {
             data: frame(None),
             picture: Some(ctx.load_texture(
                 "last-frame",
-                ColorImage::new([1, 1], egui::Color32::WHITE),
+                ColorImage::new([1, 1], crate::scene::Color32::WHITE),
                 TextureOptions::LINEAR,
             )),
         };
@@ -2395,7 +2392,7 @@ mod tests {
         };
         let texture = ctx.load_texture(
             "test",
-            ColorImage::new([2, 2], egui::Color32::RED),
+            ColorImage::new([2, 2], crate::scene::Color32::RED),
             TextureOptions::LINEAR,
         );
         cache.loaded.insert(
@@ -2531,14 +2528,14 @@ mod tests {
 
     #[test]
     fn dense_grid_caps_pixels_and_keeps_card_visible_until_web_zoom_is_ready() {
-        let web = || ColorImage::new([960, 600], egui::Color32::GREEN);
+        let web = || ColorImage::new([960, 600], crate::scene::Color32::GREEN);
         let mut frame = web();
         fit_grid(&mut frame, Render::Web, 120);
         assert!(frame.pixels.len() * 120 <= 960 * 600 * WARM_LIMIT[0]);
-        let mut icon = ColorImage::new([96, 96], egui::Color32::BLUE);
+        let mut icon = ColorImage::new([96, 96], crate::scene::Color32::BLUE);
         fit_grid(&mut icon, Render::Card, 200);
         assert_eq!(icon.size, [96, 96]);
-        let mut picture = ColorImage::new([320, 320], egui::Color32::BLUE);
+        let mut picture = ColorImage::new([320, 320], crate::scene::Color32::BLUE);
         fit_grid(&mut picture, Render::Card, 256);
         assert!(picture.pixels.len() * 256 <= 320 * 320 * WARM_LIMIT[1]);
 
@@ -2588,7 +2585,7 @@ mod tests {
 
     #[test]
     fn blank_first_frame_retries_once_and_cancellation_never_confirms_blank() {
-        use egui::Color32;
+        use crate::scene::Color32;
         let screen = |color| Some(Decoded::Pixels(ColorImage::new([4, 4], color), 1));
         let mut attempts = Vec::new();
         let image = confirm_web_capture(&|| false, |retry| {
@@ -2819,7 +2816,7 @@ mod tests {
             let item = Item::from_path(&path);
             let mut cache = Cache::default();
             cache.use_disk(dir.join("preview-cache-v1"));
-            let wait = |cache: &mut Cache, old: Option<egui::TextureId>| {
+            let wait = |cache: &mut Cache, old: Option<crate::scene::TextureId>| {
                 let start = Instant::now();
                 loop {
                     cache.poll(&ctx);
@@ -2839,7 +2836,7 @@ mod tests {
             let before = wait(&mut cache, None);
             save([20, 150, 180]);
             assert_eq!(std::fs::metadata(&path).unwrap().len(), item.size);
-            let after = wait(&mut cache, Some(before));
+            let after = wait(&mut cache, Some(before.clone()));
             assert_ne!(before, after);
             // A thumbnail reaches the UI before its disk write completes.
             // Keep the fixture alive until every worker has released the cache.
@@ -3216,7 +3213,6 @@ mod tests {
                         }
                     }
                     cache.finish_frame(&ctx);
-                    drop(ctx.tex_manager().write().take_delta());
                     if hot_ready && !hits_done && hits != 0 {
                         hot += since.elapsed();
                         hits_done = true;
@@ -3543,7 +3539,7 @@ mod tests {
             assert!(cache.scheduler.0.lock().unwrap().wanted.contains(&key));
             assert!(matches!(cache.loaded[&key].1, Content::Other));
         }
-        let image = ColorImage::new([16, 16], egui::Color32::BLUE);
+        let image = ColorImage::new([16, 16], crate::scene::Color32::BLUE);
         tx.send((key, Some(Decoded::Pixels(image, 1)), None))
             .unwrap();
         cache.poll(&ctx);
@@ -3597,7 +3593,8 @@ mod tests {
                 std::fs::write(&path, "<p>Example</p>").unwrap();
                 Item::from_path(&path)
             });
-            let pixels = Decoded::Pixels(ColorImage::new([960, 600], egui::Color32::GREEN), 1);
+            let pixels =
+                Decoded::Pixels(ColorImage::new([960, 600], crate::scene::Color32::GREEN), 1);
             for item in [&card, &zoom] {
                 disk.store(
                     &item.path,

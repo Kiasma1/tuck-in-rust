@@ -1,10 +1,9 @@
-//! Interactive-desktop test. The renderer captures only its own RGBA output.
+//! Private-desktop test. The renderer captures only its own RGBA output.
 //! With the optional upstream baseline this also reports per-panel pixel errors.
 use image::GenericImageView;
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -27,7 +26,7 @@ fn visual_scenes_are_distinct_and_events_must_be_complete_and_ordered() {
             .into_iter()
             .collect::<std::collections::HashSet<_>>()
             .len(),
-        37
+        44
     );
     assert!(scenes_match(&names.join("\n")));
     assert!(!scenes_match(&names[1..].join("\n")));
@@ -78,8 +77,104 @@ fn check_panel(name: &str, panel: &image::RgbImage, previous: &[(&str, image::Rg
     }
 }
 
+// A transparent, topmost window still covers the user's desktop if simply
+// launched minimised. Bind the child to a fresh non-input desktop before its
+// first window exists. Fail closed if the private desktop is unavailable.
+fn run_isolated(app: PathBuf, dir: &Path) {
+    use std::{ffi::c_void, io, os::windows::ffi::OsStrExt, ptr::null};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::{
+            CreateProcessW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+            CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
+        },
+    };
+    // Two test-only user32 imports. Only null device, mode and security are used.
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateDesktopW(
+            name: *const u16,
+            device: *const u16,
+            mode: *const c_void,
+            flags: u32,
+            access: u32,
+            security: *const c_void,
+        ) -> *mut c_void;
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+    }
+    let app = fs::canonicalize(app).expect("test executable");
+    let path = app.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let mut cmd = std::ffi::OsString::from("\"");
+    cmd.push(&app);
+    cmd.push("\" --check-ui \"");
+    cmd.push(dir);
+    cmd.push("\"");
+    let mut args = cmd.encode_wide().chain([0]).collect::<Vec<_>>();
+    let name = format!(
+        "TuckInTest-{}-{}\0",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let desk = name.encode_utf16().collect::<Vec<_>>();
+    let mut full = format!("WinSta0\\{name}")
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: full.as_mut_ptr(),
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // No DESKTOP_SWITCHDESKTOP, global input, viewer or inherited handles.
+    const ACCESS: u32 = 0x01 | 0x02 | 0x04 | 0x40 | 0x80;
+    // SAFETY: all native strings stay live and NUL-terminated, Windows receives
+    // distinct writable buffers. Only handles created here are closed.
+    unsafe {
+        let desktop = CreateDesktopW(desk.as_ptr(), null(), null(), 0, ACCESS, null());
+        assert!(
+            !desktop.is_null(),
+            "private desktop: {}",
+            io::Error::last_os_error()
+        );
+        if CreateProcessW(
+            path.as_ptr(),
+            args.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NO_WINDOW,
+            null(),
+            null(),
+            &startup,
+            &mut process,
+        ) == 0
+        {
+            let err = io::Error::last_os_error();
+            CloseDesktop(desktop);
+            panic!("private test process: {err}");
+        }
+        CloseHandle(process.hThread);
+        let wait = WaitForSingleObject(process.hProcess, 180_000);
+        if wait == WAIT_TIMEOUT {
+            TerminateProcess(process.hProcess, 1);
+            WaitForSingleObject(process.hProcess, 10_000);
+        }
+        let mut code = 1;
+        let read = GetExitCodeProcess(process.hProcess, &mut code);
+        CloseHandle(process.hProcess);
+        let closed = CloseDesktop(desktop);
+        assert_eq!(wait, WAIT_OBJECT_0, "private desktop test stalled");
+        assert_ne!(read, 0);
+        assert_eq!(code, 0, "isolated renderer failed");
+        assert_ne!(closed, 0, "private desktop close failed");
+    }
+}
+
 #[test]
-#[ignore = "requires a Windows desktop with OpenGL"]
+#[ignore = "requires Windows with Direct3D 11"]
 fn visual_check() {
     let app = env::var_os("TUCK_IN_EXE")
         .map(PathBuf::from)
@@ -94,14 +189,14 @@ fn visual_check() {
                 .as_millis()
         ));
     println!("Images {}", dir.display());
-    let code = Command::new(app)
-        .arg("--check-ui")
-        .arg(&dir)
-        .status()
-        .unwrap();
-    assert!(code.success());
+    run_isolated(app, &dir);
     let events = fs::read_to_string(dir.join("events.txt")).unwrap();
     println!("{events}");
+    let note = fs::read_to_string(dir.join("data/notes.json")).expect("saved note");
+    assert!(
+        note.contains("周四计划") && note.contains("去海边看日出"),
+        "{note}"
+    );
     assert!(
         scenes_match(&events),
         "missing or misordered scene: {events}"
@@ -158,16 +253,45 @@ fn visual_check() {
         let (width, height) = image.dimensions();
         let size = format!("{width}x{height}");
         assert!(fields.any(|s| s == size), "{name}.png is {size}: {line}");
+        if name.starts_with("notes-") {
+            if width >= 1280 && height >= 820 {
+                image
+                    .crop_imm(0, 0, 1280, 820)
+                    .save(dir.join(format!("{name}-canvas.png")))
+                    .unwrap();
+            }
+            let (surface, note) = match name {
+                "notes-sky" => ([248, 250, 255], [255, 240, 185]),
+                "notes-graphite" => ([31, 32, 36], [70, 62, 44]),
+                "notes-tea" => ([248, 246, 237], [249, 237, 196]),
+                "notes-dusk" => ([36, 35, 60], [81, 64, 68]),
+                _ => unreachable!(),
+            };
+            for role in [surface, note] {
+                assert!(
+                    image
+                        .pixels()
+                        .filter(|(_, _, p)| (0..3).all(|k| p[k].abs_diff(role[k]) <= 2))
+                        .take(800)
+                        .count()
+                        >= 800,
+                    "{name} missing {role:?}"
+                );
+            }
+        }
         if (width, height) != (2560, 1392) {
             continue;
         }
         let (x, y, w, h) = match name {
-            "drawer" => (10, 14, 274, 1364),
-            "calendar" => (306, 22, 1080, 1348),
-            "settings" | "settings-rules" => (870, 276, 820, 840),
+            "drawer" => (14, 21, 266, 1350),
+            "calendar" | "notes-sky" | "notes-graphite" | "notes-tea" | "notes-dusk" => {
+                (298, 21, 916, 1350)
+            }
+            "settings" => (298, 21, 916, 1350),
+            "settings-rules" => (870, 276, 820, 840),
             "files" => (0, 0, 1400, 592),
             "rule-scan" | "rule-edit" => (964, 426, 632, 540),
-            "web-blank" | "mapped-file-colors" => (306, 22, 1080, 265),
+            "web-blank" | "mapped-file-colors" => (298, 21, 916, 265),
             "quick-web-blank" => (820, 356, 920, 680),
             "organize" | "shared" | "report" | "restored" => (960, 404, 640, 584),
             _ => continue,
@@ -225,7 +349,7 @@ fn visual_check() {
             .enumerate()
             {
                 assert_eq!(
-                    roi.get_pixel(28, 290 + 41 * i as u32).0,
+                    roi.get_pixel(33, 312 + 36 * i as u32).0,
                     rgb,
                     "tag {i} center"
                 );

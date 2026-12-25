@@ -1,6 +1,6 @@
 /// Detect uniformly light backgrounds in static web screenshots. Inspect
 /// every pixel so a small mark or thin text can still count as content.
-pub(super) fn is_blank_web(image: &egui::ColorImage) -> bool {
+pub(super) fn is_blank_web(image: &crate::scene::ColorImage) -> bool {
     let mut min = [u8::MAX; 3];
     let mut max = [0; 3];
     for pixel in &image.pixels {
@@ -25,7 +25,7 @@ pub(super) fn is_blank_web(image: &egui::ColorImage) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Color32, ColorImage};
+    use crate::scene::{Color32, ColorImage};
 
     #[test]
     fn treats_uniform_and_nearly_uniform_light_backgrounds_as_blank() {

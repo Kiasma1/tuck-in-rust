@@ -215,6 +215,10 @@ fn in_panel_route(edge: usize, drawer: Rect, panel: Rect, p: Pos2) -> bool {
     };
     panel.expand(5.).contains(p) || bridge.expand(3.).contains(p)
 }
+fn unavailable_cursor(visible: bool, last: Option<Pos2>) -> Pos2 {
+    last.filter(|_| visible).unwrap_or(pos2(-10000., -10000.))
+}
+
 fn preview_due(left: &mut Option<Instant>, now: Instant, keep: bool, delay: Duration) -> bool {
     if keep {
         *left = None;
@@ -253,7 +257,8 @@ impl App {
                 0 => self.view == View::None && self.prefs.pinned,
                 1 => self.view == View::All,
                 2 | 7 => self.view == View::Calendar,
-                3 | 27 => self.settings,
+                3 => self.view == View::Settings,
+                27 => self.settings,
                 4 | 5 => self.view == View::All,
                 6 => !self.show,
                 8 => self.view == View::Search && !self.items.is_empty(),
@@ -355,6 +360,19 @@ impl App {
                         && self.files.web_blank_ready()
                         && self.files.active() == (shot.stage == 29)
                 }
+                37..=40 => {
+                    self.view == View::Notes
+                        && self.notes.count() > 0
+                        && self.theme_menu.is_none()
+                        && theme::index() == shot.stage - 37
+                }
+                41 => self.view == View::Notes && !self.notes.editing(),
+                42 => self.view == View::Notes && self.notes.editing(),
+                43 => {
+                    self.view == View::Notes
+                        && !self.notes.editing()
+                        && notes::Notes::load(&self.dir).count() == 1
+                }
                 24 => self.editor.as_ref().is_some_and(|e| e.name == "稿件"),
                 25 => self.tag_scan.as_ref().is_some_and(|review| {
                     let plan = &review.plan;
@@ -393,14 +411,16 @@ impl App {
                 .unwrap();
             writeln!(
                 out,
-                "{} {} {:?} pass={} {}x{} items={}",
+                "{} {} {:?} pass={} {}x{} items={} frames={} elapsed_ms={}",
                 CASES[shot.stage],
                 if correct { "OK" } else { "FAIL" },
                 self.view,
                 platform::passthrough(self.hwnd),
                 w,
                 h,
-                self.items.len()
+                self.items.len(),
+                shot.count,
+                shot.stage_start.elapsed().as_millis()
             )
             .unwrap();
             let name = shot.folder.join(format!("{}.png", CASES[shot.stage]));
@@ -410,7 +430,7 @@ impl App {
             shot.stage_start = Instant::now();
             shot.count = 0;
         }
-        if shot.stage >= CASES.len() || shot.start.elapsed().as_secs() > 55 {
+        if shot.stage >= CASES.len() || shot.start.elapsed().as_secs() > 180 {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -427,6 +447,25 @@ impl App {
             self.amount = if self.show { 1. } else { 0. };
             self.anim_from = self.amount;
             self.settings = n == 27;
+            if n == 41 {
+                self.notes = notes::Notes::load(&self.dir);
+                self.view = View::None;
+                self.hover = None;
+                self.prefs.theme = 0;
+            }
+            if (37..=40).contains(&n) {
+                // Keep the independent theme captures free of the preceding file operation's toast.
+                self.info = None;
+                if n == 37 {
+                    self.prefs.theme = 0;
+                }
+                self.notes.seed_demo();
+                self.view = View::Notes;
+                self.beak = 255.;
+                self.target = 255.;
+                self.preview_left = None;
+                self.files.hide();
+            }
             if n <= 14 {
                 self.view = View::None;
             }
@@ -625,7 +664,7 @@ impl App {
             return;
         }
         if shot.count == frames {
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(UserData::default()));
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot);
         }
         shot.count += 1;
         if n == 4 {
@@ -741,7 +780,16 @@ impl App {
         if self.files.active() {
             return;
         }
+        if self.theme_menu.is_some() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.theme_menu = None;
+            }
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if !self.settings && self.view == View::Notes && self.notes.escape() {
+                return;
+            }
             if self.editor.take().is_some() {
                 return;
             }
@@ -753,13 +801,22 @@ impl App {
                 self.toggle(false)
             }
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F)) {
+        if !self.settings
+            && !(self.view == View::Notes && self.notes.editing())
+            && ctx.input_mut(|i| {
+                i.consume_key(Modifiers::CTRL, Key::K)
+                    || self.view != View::Notes && i.consume_key(Modifiers::CTRL, Key::F)
+            })
+        {
             self.toggle(true);
             self.focus_search = true;
         }
     }
     fn pointer(&mut self, ctx: &Context) -> Pos2 {
-        let p = platform::cursor();
+        let Some(p) = platform::try_cursor() else {
+            // Do not synthesize a move to the screen corner on a locked or private desktop.
+            return ctx.input(|i| unavailable_cursor(self.show, i.pointer.hover_pos()));
+        };
         let scale = ctx.pixels_per_point();
         if !self.show && self.shot.is_none() {
             let mon = platform::monitor(self.prefs.active_monitor);
@@ -831,7 +888,11 @@ impl App {
         if self.transfer.is_some() || self.files.active() {
             return;
         }
-        let active = self.show && !matches!(self.view, View::None | View::Calendar);
+        let active = self.show
+            && !matches!(
+                self.view,
+                View::None | View::Calendar | View::Notes | View::Settings
+            );
         let folder = self.folder().is_some();
         if active && folder && periodic {
             self.refresh();
@@ -891,6 +952,9 @@ impl App {
             self.file_action(files::Action::Move(drops, dir));
             return;
         }
+        if matches!(self.view, View::Notes | View::Settings) {
+            return;
+        }
         let target = match self.view {
             View::Tag(i) => self.library.tags.get(i).map(|tag| tag.name.clone()),
             _ => None,
@@ -916,7 +980,12 @@ impl App {
         }
     }
     fn paint(&mut self, ctx: &Context, ui: &mut Ui, s: Rect, p: Pos2) {
-        let dialog = self.tag_scan.is_some()
+        let editing_note = self.view == View::Notes && self.notes.editing();
+        // A complete tap can arrive in a single GPUI frame. Only an already
+        // visible popup may consume that frame's outside press.
+        let theme_popup = self.theme_menu;
+        let dialog = theme_popup.is_some()
+            || self.tag_scan.is_some()
             || self.settings
             || self.editor.is_some()
             || self.organize.is_some()
@@ -926,7 +995,8 @@ impl App {
         // A transfer owns the library, not the entire Windows desktop.
         let modal = dialog || self.transfer.is_some();
         let mut input = dialog || self.files.active();
-        let mut inside = input;
+        let mut inside = input || editing_note;
+        let mut commands = 0..0;
         if self.amount > 0.001 {
             let mut child = ui.new_child(UiBuilder::new().id_salt("primary").max_rect(s));
             if modal {
@@ -938,7 +1008,9 @@ impl App {
             input |= drawer.expand(2.).contains(p);
             inside |= drawer.expand(12.).contains(p);
             if self.view != View::None && self.amount > 0.92 {
+                commands.start = child.painter().shape_count();
                 self.overlay(&mut child, s, bub, p);
+                commands.end = child.painter().shape_count();
                 let route = in_panel_route(self.prefs.edge, drawer, bub, p);
                 input |= route || self.files.active();
                 inside |= route || self.files.active();
@@ -950,6 +1022,8 @@ impl App {
                     let heading = drawer.contains(p)
                         && toward_panel(self.prefs.edge, ctx.input(|i| i.pointer.velocity()));
                     let keep = modal
+                        || editing_note
+                        || self.shot.as_ref().is_some_and(|s| s.stage >= 36)
                         || route
                         || self.hover.is_some()
                         || self.files.active()
@@ -968,13 +1042,29 @@ impl App {
                 && self.transfer.is_none()
                 && self.new_folder.is_none()
                 && !self.files.active()
-                && (drawer.contains(p) || self.view != View::None && bub.contains(p))
+                && (drawer.contains(p)
+                    || !matches!(
+                        self.view,
+                        View::None | View::Notes | View::Calendar | View::Settings
+                    ) && bub.contains(p))
             {
                 self.handle_drop(
                     ctx,
-                    self.view != View::None && self.view != View::Calendar && bub.contains(p),
+                    !matches!(
+                        self.view,
+                        View::None | View::Calendar | View::Notes | View::Settings
+                    ) && bub.contains(p),
                 );
             }
+        }
+        self.motion.track(commands, &self.view);
+        if let Some(anchor) = theme_popup {
+            if theme::popup(ui, s, anchor, &mut self.prefs.theme) {
+                self.theme_menu = None;
+                ctx.request_repaint()
+            }
+        } else if self.theme_menu.is_some() {
+            ctx.request_repaint()
         }
         self.confirm_recycle(ctx);
         self.new_folder_ui(ctx);
@@ -1107,9 +1197,9 @@ impl App {
         }
     }
 }
-impl eframe::App for App {
+impl App {
     // Feed the program's own event queue, never move the system pointer or type in other apps.
-    fn raw_input_hook(&mut self, ctx: &Context, raw: &mut RawInput) {
+    pub(super) fn raw_input_hook(&mut self, ctx: &Context, raw: &mut RawInput) {
         if std::mem::take(&mut self.drag_finished) {
             // OLE runs a nested message loop and may consume the mouse-up.
             raw.events.insert(
@@ -1131,7 +1221,57 @@ impl eframe::App for App {
             (screen.width() - 24.).clamp(324., 640.),
             (screen.height() - 24.).clamp(350., 584.),
         );
-        if shot.stage == 36 {
+        // Exercise the real toolbar and menu (including a coalesced click)
+        // rather than injecting the destination theme into preferences.
+        if (38..=40).contains(&shot.stage) {
+            let board = Rect::from_min_max(screen.min, screen.max.min(pos2(1280., 820.)));
+            let (_, panel) = self.dimensions(board);
+            let button = pos2(
+                panel.right() - if panel.width() <= 790. { 225. } else { 233. },
+                panel.top() + if panel.height() < 730. { 34. } else { 40. },
+            );
+            let pos = match shot.count {
+                2 => button,
+                6 => button + vec2(-68., 52. + (shot.stage - 37) as f32 * 43.),
+                _ => {
+                    raw.events.push(Event::PointerGone);
+                    return;
+                }
+            };
+            raw.events.push(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                raw.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            return;
+        }
+        if shot.stage >= 41 {
+            let key = |key, ctrl| Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers: if ctrl {
+                    Modifiers::CTRL
+                } else {
+                    Modifiers::NONE
+                },
+            };
+            raw.events.push(Event::PointerMoved(pos2(102., 258.)));
+            match (shot.stage, shot.count) {
+                (42, 1) => raw.events.push(key(Key::N, false)),
+                (42, 4) => raw.events.push(Event::Text("周四计划".into())),
+                (42, 5) => raw.events.push(key(Key::Enter, false)),
+                (42, 8) => raw.events.push(Event::Text("去海边看日出".into())),
+                (43, 2) => raw.events.push(key(Key::Enter, true)),
+                _ => {}
+            }
+            return;
+        }
+        if shot.stage >= 36 {
             raw.events.push(Event::PointerGone);
             return;
         }
@@ -1149,7 +1289,10 @@ impl eframe::App for App {
                     })
                 };
                 pos2(
-                    panel.right() - 55. - width("+ 添文件") - width("新建文件夹") / 2.,
+                    panel.right()
+                        - if panel.width() >= 570. { 117. } else { 55. }
+                        - width("+ 添文件")
+                        - width("新建文件夹") / 2.,
                     panel.top() + 26.,
                 )
             } else {
@@ -1186,7 +1329,6 @@ impl eframe::App for App {
             if matches!(shot.count, 9 | 10) {
                 raw.events.push(Event::Key {
                     key: Key::Enter,
-                    physical_key: None,
                     pressed: shot.count == 9,
                     repeat: false,
                     modifiers: Modifiers::NONE,
@@ -1196,8 +1338,8 @@ impl eframe::App for App {
         }
         if (30..=33).contains(&shot.stage) {
             let frame = shot.count;
-            let mapped = pos2(100., 723.);
-            let gap = pos2(295., 723.);
+            let mapped = pos2(100., 696.);
+            let gap = pos2(289., 696.);
             let card = pos2(369., 152.);
             let point = match (shot.stage, frame) {
                 (30, 0..=4) => card,
@@ -1218,16 +1360,13 @@ impl eframe::App for App {
             let source = self.library.root.join("外部拖动.txt");
             raw.hovered_files.clear();
             if shot.stage == 32 || shot.stage == 33 && frame < 5 {
-                raw.hovered_files.push(egui::HoveredFile {
+                raw.hovered_files.push(crate::scene::HoveredFile {
                     path: Some(source.clone()),
-                    ..Default::default()
                 });
             }
             if (shot.stage, frame) == (33, 5) {
-                raw.dropped_files.push(egui::DroppedFile {
-                    path: Some(source),
-                    ..Default::default()
-                });
+                raw.dropped_files
+                    .push(crate::scene::DroppedFile { path: Some(source) });
             }
             return;
         }
@@ -1246,7 +1385,6 @@ impl eframe::App for App {
                 if matches!(shot.count, 6 | 7) {
                     raw.events.push(Event::Key {
                         key: Key::Space,
-                        physical_key: None,
                         pressed: shot.count == 6,
                         repeat: false,
                         modifiers: Modifiers::NONE,
@@ -1262,8 +1400,7 @@ impl eframe::App for App {
                 .push(Event::PointerMoved(screen.center() + vec2(inset, 100.)));
             if shot.count == 3 {
                 raw.events.push(Event::MouseWheel {
-                    unit: MouseWheelUnit::Point,
-                    delta: vec2(0., -489.),
+                    delta: vec2(0., -781.),
                     modifiers: Modifiers::NONE,
                 });
             }
@@ -1298,8 +1435,8 @@ impl eframe::App for App {
             let p = match (n, f) {
                 (21..=23, 6) => pos2(358., 172.),
                 (23, 7..=9) => pos2(575., 150.),
-                (21, 7..=9) => pos2(102., 469.),
-                (22, 7..=9) => pos2(102., 682.),
+                (21, 7..=9) => pos2(102., 477.),
+                (22, 7..=9) => pos2(102., 660.),
                 _ => pos2(395., 150.),
             };
             raw.events.push(Event::PointerMoved(p));
@@ -1321,15 +1458,14 @@ impl eframe::App for App {
                     pressed: f == 1 || f == 6,
                     repeat: false,
                     modifiers: Modifiers::NONE,
-                    physical_key: None,
                 });
             }
             return;
         }
         if shot.stage >= 14 {
             let p = match shot.stage {
-                14 => pos2(100., 131.),
-                15 => pos2(295., 131.),
+                14 => pos2(100., 150.),
+                15 => pos2(289., 150.),
                 16 => pos2(430., 175.),
                 _ => pos2(160., 48.),
             };
@@ -1337,11 +1473,11 @@ impl eframe::App for App {
             return;
         }
         let p = match shot.stage {
-            1 => pos2(99., 131.),
-            2 => pos2(102., 211.),
+            1 => pos2(99., 150.),
+            2 => pos2(102., 222.),
             3 => pos2(257., 41.),
-            8 => pos2(85., 86.),
-            10 => pos2(94., screen.bottom() - 41.),
+            8 => pos2(85., 98.),
+            10 => pos2(94., screen.bottom() - 54.),
             11 => card.center_top() + vec2(87., 90.),
             12 => card.right_bottom() - vec2(75., 29.),
             13 if shot.count < 9 => card.left_bottom() + vec2(75., -29.),
@@ -1373,34 +1509,37 @@ impl eframe::App for App {
             raw.events.push(Event::Text("指南".to_owned()));
         }
     }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+    pub(super) fn on_exit(&mut self) {
         if self.shot.is_none() {
             if let Err(e) = self.prefs_save.flush(&self.prefs, &self.dir) {
                 eprintln!("保存设置失败：{e}");
             }
         }
     }
-    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
-        [0.; 4]
-    }
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    pub(super) fn update(&mut self, ctx: &Context) {
         let prev = self.prefs.clone();
         let cmd = platform::command();
         if cmd != 0 {
             self.command(ctx, cmd)
         }
         self.capture(ctx);
+        theme::set(self.prefs.theme);
+        theme::reduce(
+            self.prefs.reduce_motion || platform::reduced_motion() || self.shot.is_some(),
+        );
         self.escape(ctx);
         self.check_data();
         self.files.poll_previews(ctx);
         let lang = set_lang(self.prefs.lang);
         self.calendar.set_language(lang);
-        let mouse = if self.shot.as_ref().is_some_and(|s| s.stage >= 14) {
+        let mouse = if self.shot.as_ref().is_some_and(|s| s.stage >= 14)
+            || ctx.input(|i| !i.raw.dropped_files.is_empty())
+        {
             ctx.input(|i| i.pointer.hover_pos().unwrap_or(Pos2::ZERO))
         } else {
             self.pointer(ctx)
         };
-        let t = if platform::reduced_motion() {
+        let t = if theme::reduced() {
             1.
         } else {
             (self.anim_at.elapsed().as_secs_f32() / if self.show { 0.28 } else { 0.17 }).min(1.)
@@ -1408,11 +1547,31 @@ impl eframe::App for App {
         let to = if self.show { 1. } else { 0. };
         self.amount = self.anim_from + (to - self.anim_from) * easing(t, self.show);
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-            let s = ui.max_rect();
+            let mut s = ui.max_rect();
+            // Use the reference artboard when it fits. Never resize the system desktop.
+            if self
+                .shot
+                .as_ref()
+                .is_some_and(|shot| (37..=40).contains(&shot.stage))
+            {
+                s.max = s.max.min(pos2(1280., 820.));
+            }
             self.paint(ctx, ui, s, mouse);
         });
         self.files.finish_previews(ctx);
+        if prev.theme != self.prefs.theme || prev.reduce_motion != self.prefs.reduce_motion {
+            ctx.request_repaint()
+        }
         self.apply_prefs(prev, ctx);
+        if self.shot.is_none() && ctx.input(|i| i.viewport().close_requested()) {
+            if let Err(err) = self.notes.flush() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.toggle(true);
+                self.select(View::Notes, 255.);
+                self.notify(format!("无法保存便签，已取消退出。{err}"));
+                return;
+            }
+        }
         // Tray, Settings and WM_CLOSE all reach this same native close event.
         if self.shot.is_none()
             && ctx.input(|i| i.viewport().close_requested())
@@ -1670,6 +1829,15 @@ mod tests {
                 assert!(next.contains_key(&items[64].path));
             }
         });
+    }
+
+    #[test]
+    fn unavailable_global_cursor_preserves_window_input_without_opening_the_drawer() {
+        let local = pos2(80., 258.);
+        assert_eq!(unavailable_cursor(true, Some(local)), local);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 820.));
+        assert!(!screen.contains(unavailable_cursor(false, Some(local))));
+        assert!(!screen.contains(unavailable_cursor(true, None)));
     }
 
     #[test]

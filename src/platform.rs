@@ -44,13 +44,14 @@ pub fn mark_open(h: isize, open: bool) {
     }
 }
 // Always poll tray commands. Only pointer-driven paints may be suppressed.
-static WAKE: std::sync::RwLock<egui::Rect> = std::sync::RwLock::new(egui::Rect::EVERYTHING);
-pub fn wake_area(area: egui::Rect) {
+static WAKE: std::sync::RwLock<crate::scene::Rect> =
+    std::sync::RwLock::new(crate::scene::Rect::EVERYTHING);
+pub fn wake_area(area: crate::scene::Rect) {
     *WAKE.write().unwrap() = area;
 }
 /// Wake the renderer when a pointer crosses into the overlay. A stationary
 /// pointer and a closed drawer do not need continuous full-screen redraws.
-pub fn watch_cursor(ctx: egui::Context) {
+pub fn watch_cursor(ctx: crate::scene::Context) {
     std::thread::spawn(move || {
         let mut last = cursor();
         loop {
@@ -63,7 +64,7 @@ pub fn watch_cursor(ctx: egui::Context) {
                     && WAKE
                         .read()
                         .unwrap()
-                        .contains(egui::pos2(pt.x as f32, pt.y as f32))
+                        .contains(crate::scene::pos2(pt.x as f32, pt.y as f32))
             {
                 ctx.request_repaint();
             }
@@ -75,12 +76,12 @@ static COMMAND: AtomicU32 = AtomicU32::new(0);
 pub fn command() -> u32 {
     COMMAND.swap(0, Ordering::AcqRel)
 }
+pub fn try_cursor() -> Option<POINT> {
+    let mut p = POINT::default();
+    (unsafe { GetCursorPos(&mut p) } != 0).then_some(p)
+}
 pub fn cursor() -> POINT {
-    unsafe {
-        let mut p = POINT::default();
-        GetCursorPos(&mut p);
-        p
-    }
+    try_cursor().unwrap_or_default()
 }
 pub fn monitor(active: bool) -> RECT {
     unsafe {
@@ -128,6 +129,13 @@ pub fn allowed(scope: usize) -> bool {
 }
 pub fn place(h: isize, r: RECT) {
     unsafe {
+        // Suppress Win32's implicit non-client padding on a captionless GPUI
+        // popup. Desktop coordinates and client coordinates now share an origin.
+        let style = GetWindowLongPtrW(h as _, GWL_STYLE) as u32;
+        let overlay = (style | WS_POPUP) & !(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU);
+        if overlay != style {
+            SetWindowLongPtrW(h as _, GWL_STYLE, overlay as isize);
+        }
         SetWindowPos(
             h as _,
             HWND_TOPMOST,
@@ -135,7 +143,7 @@ pub fn place(h: isize, r: RECT) {
             r.top,
             r.right - r.left,
             r.bottom - r.top,
-            SWP_NOACTIVATE,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
 }

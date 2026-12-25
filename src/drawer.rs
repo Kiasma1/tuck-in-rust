@@ -20,27 +20,45 @@ impl App {
         let y = r.top();
         let right = r.right();
         let p = ui.painter().clone();
-        shadow(&p, r, 16, 58);
-        panel(
-            &p,
+        let colors = theme::get();
+        let rad = theme::radius();
+        shadow(&p, r, rad, 58);
+        p.literal().rect(
             r,
-            16,
-            Color32::from_rgba_premultiplied(25, 25, 25, 242),
-            28,
+            rad,
+            colors.sidebar,
+            (1., colors.line),
+            StrokeKind::Inside,
         );
-        let cy = y + if top { 22. } else { 27. };
-        panel(&p, at(pos2(x + 27., cy), 24., 24.), 7, white(20), 30);
-        self.icons.paint(&p, "logo", pos2(x + 27., cy), 22., 255);
-        left_text(&p, pos2(x + 47., cy), "Tuck In", 13.5, true, 242);
+        let cy = y + if top { 22. } else { 33. };
+        let logo = pos2(x + 35., cy);
+        let brand = p.literal();
+        brand.rect_filled(at(logo, 32., 32.), 9, colors.accent);
+        brand.rect_stroke(
+            at(logo - vec2(0., 4.), 12., 10.),
+            2,
+            (1.6, colors.on),
+            StrokeKind::Inside,
+        );
+        brand.rect_stroke(
+            at(logo + vec2(0., 4.), 18., 9.),
+            2,
+            (1.6, colors.on),
+            StrokeKind::Inside,
+        );
+        brand.line_segment([logo - vec2(3., 5.), logo + vec2(3., -5.)], (1., colors.on));
+        brand.line_segment([logo + vec2(-2., 2.), logo + vec2(2., 2.)], (2., colors.on));
+        left_text(&p, pos2(x + 61., cy), "Tuck In", 17.5, true, 242);
         let badge_w = p
             .layout_no_wrap(VERSION.into(), font(10.5, true), gray(202))
             .size()
             .x
             + 12.;
-        let v = rect(x + 98., cy - 9.5, badge_w, 19.);
-        panel(&p, v, 5, white(14), 22);
-        center_text(&p, v.center(), VERSION, 10.5, true, 202);
-        let cog = at(pos2(right - 26., cy), 26., 26.);
+        let v = rect(x + 123., cy - 9.5, badge_w, 19.);
+        if top {
+            center_text(&p, v.center(), VERSION, 10.5, true, 202);
+        }
+        let cog = at(pos2(right - 30., cy), 32., 32.);
         let res = hit(ui, cog, "settings");
         if res.hovered() {
             panel(&p, cog, 8, white(24), 36);
@@ -53,18 +71,25 @@ impl App {
             if res.hovered() { 255 } else { 181 },
         );
         if res.clicked() {
-            self.settings = true
+            if self.view == View::Settings {
+                self.close_panel()
+            } else {
+                self.select(
+                    View::Settings,
+                    if top { cog.center().x } else { cog.center().y },
+                )
+            }
         }
-        let pin = rect(cog.left() - 61., cy - 12.5, 56., 25.);
+        let pin = rect(cog.left() - 60., cy - 16., 56., 32.);
         let res = hit(ui, pin, "pin");
-        let (a, b, c) = if self.prefs.pinned {
-            (41, 87, 255)
-        } else if res.hovered() {
-            (28, 61, 255)
+        let c = if self.prefs.pinned || res.hovered() {
+            242
         } else {
-            (13, 28, 181)
+            181
         };
-        panel(&p, pin, 13, white(a), b);
+        if self.prefs.pinned || res.hovered() {
+            brand.rect_filled(pin, 9, colors.soft);
+        }
         self.icons
             .paint(&p, "pin", pin.left_center() + vec2(15., 0.), 11., c);
         center_text(&p, pin.center() + vec2(8., 0.), t("pin"), 11., false, c);
@@ -72,20 +97,22 @@ impl App {
             self.prefs.pinned = !self.prefs.pinned
         }
         let hy = y + if top { 43. } else { 51. };
-        p.hline(x + 1.0..=right - 1., hy, Stroke::new(1.0_f32, white(20)));
+        if top {
+            p.hline(x + 1.0..=right - 1., hy, Stroke::new(1.0_f32, white(20)));
+        }
         let sr = if top {
             rect(v.right() + 10., y + 8., 210., 27.)
         } else {
-            rect(x + 12., hy + 9., 250., 30.)
+            rect(x + 15., y + 63., r.width() - 30., 36.)
         };
         let id = Id::new("global-search");
         let focused = ui.memory(|m| m.has_focus(id));
-        panel(
-            &p,
+        p.literal().rect(
             sr,
-            16,
-            Color32::from_black_alpha(if focused { 112 } else { 82 }),
-            if focused { 82 } else { 26 },
+            11,
+            colors.paper,
+            (1., if focused { colors.accent } else { colors.line }),
+            StrokeKind::Inside,
         );
         self.icons
             .paint(&p, "search", sr.left_center() + vec2(16., 0.), 13., 130);
@@ -120,11 +147,18 @@ impl App {
                 left_text(
                     &p.with_clip_rect(area),
                     area.left_center(),
-                    t("searchPlaceholder"),
+                    if t("setGroupLang") == "界面语言" {
+                        "搜索文件或便签".into()
+                    } else {
+                        t("searchPlaceholder")
+                    },
                     12.,
                     false,
-                    119,
+                    135,
                 );
+                let key = sr.right_center() - vec2(30., 0.);
+                brand.rect_stroke(at(key, 36., 19.), 5, (1., colors.line), StrokeKind::Inside);
+                center_text(&p, key, "Ctrl K", 10.5, true, 174);
             }
         } else {
             let clear = at(sr.right_center() - vec2(16., 0.), 18., 18.);
@@ -151,11 +185,11 @@ impl App {
                 self.close_panel();
             }
         }
-        let foot = r.bottom() - if top { 43. } else { 87. };
+        let foot = r.bottom() - if top { 43. } else { 98. };
         let body = if top {
             rect(x + 12., hy + 2., r.width() - 24., foot - hy - 4.)
         } else {
-            rect(x + 11., hy + 46., r.width() - 22., foot - hy - 46.)
+            rect(x + 12., y + 108., r.width() - 24., foot - y - 108.)
         };
         let mut sub = ui.new_child(UiBuilder::new().max_rect(body).id_salt("drawer-body"));
         sub.set_clip_rect(body.intersect(ui.clip_rect()));
@@ -188,6 +222,16 @@ impl App {
                 },
             ));
         }
+        let search_notes = !self.query.trim().is_empty();
+        rows.push((
+            View::Notes,
+            if search_notes {
+                "在便签中搜索".to_string()
+            } else {
+                "便签".to_string()
+            },
+            self.notes.count().to_string(),
+        ));
         let cut = rows.len();
         for (idx, tag) in self.library.tags.iter().enumerate() {
             rows.push((View::Tag(idx), tr(&tag.name), count(&tag.name)))
@@ -226,7 +270,7 @@ impl App {
         scroll = scroll
             .id_salt(("side", top))
             .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+            .scroll_bar_visibility(crate::scene::scroll_area::ScrollBarVisibility::AlwaysHidden);
         scroll.show(&mut sub, |ui| {
             let mut pos = ui.min_rect().min + vec2(0., if top { 6. } else { 4. });
             let start = pos;
@@ -240,23 +284,33 @@ impl App {
                         pos.x += 42.;
                         b
                     } else {
-                        let sep = pos.y + 4.;
+                        let sep = pos.y + 7.;
                         ui.painter().hline(
                             pos.x + 2.0..=pos.x + body.width() - 2.,
                             sep,
                             (1., white(18)),
                         );
-                        let sy = sep + 15.;
+                        let sy = sep + 8.;
                         left_text(
                             ui.painter(),
-                            pos2(pos.x + 2., sy + 11.),
-                            if is_tag { t("secTags") } else { t("secLinked") },
+                            pos2(pos.x + 12., sy + 11.),
+                            if t("setGroupLang") == "界面语言" {
+                                if is_tag {
+                                    "标签分类".to_owned()
+                                } else {
+                                    "映射文件夹".to_owned()
+                                }
+                            } else if is_tag {
+                                t("secTags")
+                            } else {
+                                t("secLinked")
+                            },
                             10.5,
                             true,
                             130,
                         );
                         let b = rect(pos.x + body.width() - 24., sy, 22., 22.);
-                        pos.y = sy + 30.;
+                        pos.y = sy + 24.;
                         b
                     };
                     let resp = hit(ui, btn, ("section", is_tag));
@@ -286,7 +340,7 @@ impl App {
                     break;
                 }
                 let (view, label, count) = &rows[i];
-                let h = if top { 31. } else { 35. };
+                let h = if top { 31. } else { 34. };
                 let w = if top {
                     let a =
                         ui.painter()
@@ -299,7 +353,7 @@ impl App {
                 if top {
                     pos.x += w + 6.
                 } else {
-                    pos.y += h + 6.
+                    pos.y += h + 2.
                 }
                 let resp = ui
                     .interact(
@@ -360,8 +414,15 @@ impl App {
                     if !self.files.active()
                         && self.drag_tag.is_none()
                         && (resp.clicked()
-                            || interactive && ready && (!res.has_focus() || self.query.is_empty()))
+                            || interactive
+                                && ready
+                                && !self.prefs.click_only
+                                && !(self.view == View::Notes && self.notes.editing())
+                                && (!res.has_focus() || self.query.is_empty()))
                     {
+                        if *view == View::Notes && search_notes {
+                            self.notes.search(self.query.clone());
+                        }
                         self.select(
                             view.clone(),
                             if top { row.center().x } else { row.center().y },
@@ -399,16 +460,15 @@ impl App {
                 } else {
                     self.view == *view
                 };
-                let (a, b) = if active {
-                    (28, 71)
-                } else if hovered {
-                    (19, 46)
-                } else {
-                    (9, 19)
-                };
                 let pp = ui.painter();
-                panel(pp, row, 10, white(a), b);
-                let c = row.left_center() + vec2(17.5, 0.);
+                if active || hovered {
+                    pp.literal().rect_filled(
+                        row,
+                        10,
+                        if active { colors.soft } else { colors.wash },
+                    );
+                }
+                let c = row.left_center() + vec2(21., 0.);
                 match view {
                     View::All => self.icons.paint(pp, "grid", c, 14., 207),
                     View::Untagged => {
@@ -423,6 +483,14 @@ impl App {
                             pp.add(Shape::line(pts, (1.4, white(107))));
                         }
                     }
+                    View::Notes => {
+                        let icon = pp.literal();
+                        let color = if active { colors.tone } else { colors.sub };
+                        icon.rect_stroke(at(c, 16., 16.), 4, (1.4, color), StrokeKind::Inside);
+                        for (dy, w) in [(-2., 4.), (2., 1.)] {
+                            icon.line_segment([c + vec2(-4., dy), c + vec2(w, dy)], (1.4, color));
+                        }
+                    }
                     View::Calendar => {
                         let c = c + vec2(1., 0.);
                         panel(pp, at(c, 17., 17.), 5, white(28), 56);
@@ -430,8 +498,8 @@ impl App {
                     }
                     View::Tag(k) => {
                         let [a, b, c1] = self.library.tags[*k].color;
-                        pp.circle_filled(c, 8.5, white(56));
-                        pp.circle_filled(c, 7.5, Color32::from_rgb(a, b, c1));
+                        pp.literal()
+                            .circle_filled(c, 6., Color32::from_rgb(a, b, c1));
                     }
                     View::Map(_) => self.icons.paint(pp, "folder", c, 15., 198),
                     _ => {}
@@ -443,18 +511,18 @@ impl App {
                     n.size().x + 14.,
                     17.,
                 );
-                pp.rect_filled(badge, 9, white(19));
+
                 pp.galley(badge.center() - n.size() * 0.5, n, gray(160));
-                let name_at =
-                    row.left_center() + vec2(if *view == View::Calendar { 36. } else { 34. }, 0.);
-                left_text(
-                    &pp.with_clip_rect(row.with_max_x(badge.left() - 5.)),
-                    name_at,
-                    label,
-                    12.5,
-                    false,
-                    237,
-                );
+                let name_at = row.left_center() + vec2(41., 0.);
+                pp.literal()
+                    .with_clip_rect(row.with_max_x(badge.left() - 5.))
+                    .text(
+                        name_at,
+                        Align2::LEFT_CENTER,
+                        label,
+                        font(13.5, active),
+                        if active { colors.tone } else { colors.ink },
+                    );
             }
             if self.library.mappings.is_empty() {
                 let b = Rect::from_min_size(pos, vec2(if top { 151. } else { body.width() }, 30.));
@@ -517,13 +585,13 @@ impl App {
                 se: 15,
                 ..Default::default()
             },
-            Color32::from_rgba_unmultiplied(18, 18, 18, 140),
+            colors.sidebar,
         );
         p.hline(x + 1.0..=right - 1., foot, (1., white(20)));
         let a = rect(
             x + 11.,
             foot + if top { 7. } else { 10. },
-            if top { 215. } else { 196. },
+            if top { 215. } else { 185. },
             26.,
         );
         let open = hit(ui, a, "vault");
@@ -548,14 +616,9 @@ impl App {
         let a = if top {
             rect(right - 254., foot + 7., 132., 27.)
         } else {
-            rect(x + 11., foot + 44., 148., 31.)
+            rect(x + 14., foot + 48., 128., 35.)
         };
-        let b = rect(
-            a.right() + 6.,
-            a.top(),
-            if top { 103. } else { 98. },
-            a.height(),
-        );
+        let b = rect(a.right() + 6., a.top(), 103., a.height());
         for (k, q, ic, txt) in [
             (0, a, "desktop", "organizeDesktop"),
             (1, b, "plus", "addFiles"),

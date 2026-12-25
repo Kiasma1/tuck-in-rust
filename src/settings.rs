@@ -1,9 +1,9 @@
 //! The modal edits in-memory preferences. The owner handles all filesystem and system actions.
-use crate::{library::Tag, skin::*, Prefs};
-use egui::{
-    self, pos2, vec2, Align2, Color32, Frame, Margin, Rect, ScrollArea, Sense, Stroke, Ui,
+use crate::scene::{
+    pos2, vec2, Align2, Color32, Frame, Margin, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui,
     UiBuilder,
 };
+use crate::{library::Tag, skin::*, Prefs};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,8 +55,8 @@ fn row(ui: &mut Ui, title: &str, sub: &str, cw: f32) -> Rect {
         .painter()
         .layout(sub.to_owned(), font(11., false), gray(128), w);
     // The stylesheet uses a 16px label line box and a 1.4 line height for 11px hints.
-    let ah = 16. * a.rows.len().max(1) as f32;
-    let bh = 15.4 * b.rows.len().max(1) as f32;
+    let ah = 16. * a.line_count().max(1) as f32;
+    let bh = 15.4 * b.line_count().max(1) as f32;
     let h = (ah + 2. + bh).max(33.4);
     let r = line(ui, h + if stack { 37. } else { 0. });
     let y = r.top() + (h - ah - bh - 2.) * 0.5;
@@ -72,7 +72,11 @@ fn row(ui: &mut Ui, title: &str, sub: &str, cw: f32) -> Rect {
 }
 
 fn switch(ui: &mut Ui, key: &str, state: &mut bool) {
-    let sub = t(&format!("{key}Sub"));
+    let sub = match key {
+        "减少动态效果" => "关闭滑动和渐变，始终尊重系统的减少动态效果设置".into(),
+        "仅点击时展开" => "鼠标经过时保持当前面板，拖放文件仍可悬停展开目标".into(),
+        _ => t(&format!("{key}Sub")),
+    };
     let title = if key == "setShortcut" {
         format!("{}（Alt + Space）", t(key))
     } else {
@@ -88,29 +92,18 @@ fn switch(ui: &mut Ui, key: &str, state: &mut bool) {
     if resp.clicked() {
         *state = !*state;
     }
-    let v = ui.ctx().animate_bool_with_time(resp.id, *state, 0.18);
-    let color = Color32::from_rgb(
-        (51. - 15. * v) as u8,
-        (51. + 134. * v) as u8,
-        (51. + 36. * v) as u8,
-    );
-    panel(
-        ui.painter(),
-        r,
-        10,
-        color,
-        if resp.hovered() {
-            76
-        } else if *state {
-            51
-        } else {
-            31
-        },
-    );
-    ui.painter().circle_filled(
+    let v = ui.ctx().animate_bool_with_time(resp.id, *state, 0.16);
+    let colors = crate::theme::get();
+    let brush = ui.painter().literal();
+    brush.rect_filled(r, 10, colors.sub.linear_multiply(0.46));
+    brush.rect_filled(r, 10, colors.accent.linear_multiply(v));
+    if resp.hovered() {
+        brush.rect_stroke(r, 10, (1., colors.tone), StrokeKind::Inside);
+    }
+    brush.circle_filled(
         r.left_center() + vec2(10. + 16. * v, 0.),
         7.,
-        gray((220. + 35. * v) as u8),
+        if *state { colors.on } else { colors.paper },
     );
 }
 
@@ -176,7 +169,7 @@ fn choice(ui: &mut Ui, r: Rect, key: &str, options: &[impl AsRef<str>], value: &
         237,
     );
     let p = r.right_center() - vec2(8., 0.);
-    ui.painter().add(egui::Shape::line(
+    ui.painter().add(crate::scene::Shape::line(
         vec![p - vec2(3.5, 2.), p + vec2(0., 1.5), p + vec2(3.5, -2.)],
         Stroke::new(1.4_f32, gray(235)),
     ));
@@ -184,11 +177,11 @@ fn choice(ui: &mut Ui, r: Rect, key: &str, options: &[impl AsRef<str>], value: &
     if resp.clicked() {
         ui.memory_mut(|m| m.toggle_popup(id));
     }
-    egui::popup_below_widget(
+    crate::scene::popup_below_widget(
         ui,
         id,
         &resp,
-        egui::PopupCloseBehavior::CloseOnClick,
+        crate::scene::PopupCloseBehavior::CloseOnClick,
         |ui| {
             ui.set_min_width((r.width() - 16.).max(100.));
             for (i, item) in options.iter().enumerate() {
@@ -205,7 +198,7 @@ fn slider(ui: &mut Ui, key: &str, value: &mut u32, lo: u32, hi: u32, step: u32, 
     let r = row(ui, &title, &t(&format!("{key}Sub")), 132.);
     let response = ui
         .interact(r, ui.id().with(key), Sense::click_and_drag())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+        .on_hover_cursor(crate::scene::CursorIcon::PointingHand);
     let track = r.shrink2(vec2(6., 12.));
     if let Some(pos) = response.interact_pointer_pos() {
         let fraction = ((pos.x - track.left()) / track.width()).clamp(0., 1.);
@@ -379,50 +372,50 @@ pub fn show(
     maps: &[PathBuf],
     icons: &Icons,
     save_failed: bool,
+    docked: bool,
 ) -> Option<Action> {
     let mut out = None;
-    let card = at(
-        screen.center(),
-        (screen.width() - 48.).clamp(280., 820.),
-        (screen.height() - 48.).clamp(240., 840.),
-    );
-    ui.painter()
-        .rect_filled(screen, 0, Color32::from_black_alpha(107));
-    let backdrop = ui.interact(
-        screen,
-        ui.make_persistent_id("settings-backdrop"),
-        Sense::click(),
-    );
-    if backdrop.clicked()
-        && backdrop
-            .interact_pointer_pos()
-            .is_some_and(|p| !card.contains(p))
-    {
-        out = Some(Action::Close);
-    }
-    ui.painter().add(
-        egui::epaint::Shadow {
-            offset: [0, 28],
-            blur: 72,
-            spread: 0,
-            color: Color32::from_black_alpha(199),
+    let card = if docked {
+        screen
+    } else {
+        let card = at(
+            screen.center(),
+            (screen.width() - 48.).clamp(280., 820.),
+            (screen.height() - 48.).clamp(240., 840.),
+        );
+        ui.painter()
+            .rect_filled(screen, 0, Color32::from_black_alpha(107));
+        let backdrop = ui.interact(
+            screen,
+            ui.make_persistent_id("settings-backdrop"),
+            Sense::click(),
+        );
+        if backdrop.clicked()
+            && backdrop
+                .interact_pointer_pos()
+                .is_some_and(|p| !card.contains(p))
+        {
+            out = Some(Action::Close);
         }
-        .as_shape(card, 16),
-    );
-    panel(
-        ui.painter(),
-        card,
-        16,
-        Color32::from_rgba_unmultiplied(26, 26, 26, 250),
-        36,
-    );
+        ui.painter().add(
+            crate::scene::Shadow {
+                offset: [0, 28],
+                blur: 72,
+                spread: 0,
+                color: Color32::from_black_alpha(199),
+            }
+            .as_shape(card, 16),
+        );
+        panel(ui.painter(), card, 16, crate::theme::get().bg, 36);
+        card
+    };
     let (x, y, w, h) = (card.left(), card.top(), card.width(), card.height());
     icons.paint(ui.painter(), "settings", pos2(x + 24.5, y + 27.5), 15., 242);
     left_text(
         ui.painter(),
         pos2(x + 40., y + 27.5),
-        t("settings"),
-        14.,
+        format!("{}    ·    {}", t("settings"), crate::VERSION),
+        15.,
         true,
         242,
     );
@@ -477,7 +470,7 @@ pub fn show(
         UiBuilder::new()
             .id_salt("settings-body")
             .max_rect(body_r)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
+            .layout(crate::scene::Layout::top_down(crate::scene::Align::Min)),
     );
     body.set_clip_rect(ui.clip_rect().intersect(body_r));
     body.spacing_mut().scroll.floating = true;
@@ -511,6 +504,12 @@ fn body_contents(
 ) -> Option<Action> {
     let mut out = None;
     ui.spacing_mut().item_spacing.y = 14.;
+    group(ui, "外观与交互", |ui| {
+        let r = line(ui, 121.);
+        crate::theme::choices(ui, r, &mut p.theme, false);
+        switch(ui, "减少动态效果", &mut p.reduce_motion);
+        switch(ui, "仅点击时展开", &mut p.click_only);
+    });
     group(ui, &t("setGroupLang"), |ui| {
         let r = row(ui, &t("setLangLabel"), &t("setLangSub"), 176.);
         choice(ui, r, "language", &NAMES, &mut p.lang);
@@ -551,7 +550,7 @@ fn body_contents(
             gray(130),
             ui.available_width(),
         );
-        let r = line(ui, desc.size().y.max(desc.rows.len() as f32 * 16.5));
+        let r = line(ui, desc.size().y.max(desc.line_count() as f32 * 16.5));
         ui.painter().galley(r.min, desc, gray(130));
         let div = line(ui, 6.);
         ui.painter().hline(
@@ -685,7 +684,7 @@ fn body_contents(
             8,
             tint(if site.hovered() { 76 } else { 46 }),
             Stroke::new(1_f32, tint(115)),
-            egui::StrokeKind::Inside,
+            crate::scene::StrokeKind::Inside,
         );
         ui.painter().text(
             site.rect.center(),
@@ -717,16 +716,8 @@ fn body_contents(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn test_context() -> egui::Context {
-        let ctx = egui::Context::default();
-        let mut fonts = egui::FontDefinitions::default();
-        let family = egui::FontFamily::Proportional;
-        fonts.families.insert(
-            egui::FontFamily::Name("bold".into()),
-            fonts.families[&family].clone(),
-        );
-        ctx.set_fonts(fonts);
-        ctx
+    fn test_context() -> crate::scene::Context {
+        crate::scene::Context::default()
     }
 
     #[test]
@@ -736,13 +727,13 @@ mod tests {
             let mut action = None;
             let mut target = None;
             let _ = ctx.run(
-                egui::RawInput {
+                crate::scene::RawInput {
                     screen_rect: Some(rect(0., 0., 510., 320.)),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default()
+                    crate::scene::CentralPanel::default()
                         .frame(Frame::NONE)
                         .show(ctx, |ui| {
                             rules(ui, &[], &mut action);
@@ -755,15 +746,15 @@ mod tests {
             (action, target)
         };
         let pos = frame(vec![]).1.unwrap();
-        let click = |pressed| egui::Event::PointerButton {
+        let click = |pressed| crate::scene::Event::PointerButton {
             pos,
-            button: egui::PointerButton::Primary,
+            button: crate::scene::PointerButton::Primary,
             pressed,
-            modifiers: egui::Modifiers::NONE,
+            modifiers: crate::scene::Modifiers::NONE,
         };
         assert_eq!(
             frame(vec![
-                egui::Event::PointerMoved(pos),
+                crate::scene::Event::PointerMoved(pos),
                 click(true),
                 click(false)
             ])
@@ -790,13 +781,13 @@ mod tests {
                 let mut result = None;
                 let mut rows = Vec::new();
                 let _ = ctx.run(
-                    egui::RawInput {
+                    crate::scene::RawInput {
                         screen_rect: Some(screen),
                         events,
                         ..Default::default()
                     },
                     |ctx| {
-                        egui::CentralPanel::default()
+                        crate::scene::CentralPanel::default()
                             .frame(Frame::NONE)
                             .show(ctx, |ui| {
                                 rules(ui, &tags, &mut result);
@@ -821,15 +812,15 @@ mod tests {
                 assert!(content.y_range().contains(edit.center().y));
             }
             let pos = rows.last().unwrap().1.center();
-            let click = |pressed| egui::Event::PointerButton {
+            let click = |pressed| crate::scene::Event::PointerButton {
                 pos,
-                button: egui::PointerButton::Primary,
+                button: crate::scene::PointerButton::Primary,
                 pressed,
-                modifiers: egui::Modifiers::NONE,
+                modifiers: crate::scene::Modifiers::NONE,
             };
             assert_eq!(
                 frame(vec![
-                    egui::Event::PointerMoved(pos),
+                    crate::scene::Event::PointerMoved(pos),
                     click(true),
                     click(false)
                 ])
@@ -848,13 +839,13 @@ mod tests {
         let mut frame = |events| {
             let mut result = None;
             let _ = ctx.run(
-                egui::RawInput {
+                crate::scene::RawInput {
                     screen_rect: Some(screen),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default()
+                    crate::scene::CentralPanel::default()
                         .frame(Frame::NONE)
                         .show(ctx, |ui| {
                             result = show(
@@ -866,6 +857,7 @@ mod tests {
                                 &[],
                                 &icons,
                                 false,
+                                false,
                             );
                         });
                 },
@@ -874,15 +866,15 @@ mod tests {
         };
         assert_eq!(frame(vec![]), None);
         let pos = pos2(1013., screen.bottom() - 51.);
-        let click = |pressed| egui::Event::PointerButton {
+        let click = |pressed| crate::scene::Event::PointerButton {
             pos,
-            button: egui::PointerButton::Primary,
+            button: crate::scene::PointerButton::Primary,
             pressed,
-            modifiers: egui::Modifiers::NONE,
+            modifiers: crate::scene::Modifiers::NONE,
         };
         assert_eq!(
             frame(vec![
-                egui::Event::PointerMoved(pos),
+                crate::scene::Event::PointerMoved(pos),
                 click(true),
                 click(false)
             ]),

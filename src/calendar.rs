@@ -1,12 +1,12 @@
 //! Calendar and local reminders. All geometry is in logical points.
+use crate::scene::{
+    pos2, vec2, Align2, Color32 as C, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind,
+    TextEdit, Ui, UiBuilder,
+};
 use crate::skin::{
     center_text, font, hit, left_text, rect as box_at, right_text, text_width, tr, white,
 };
 use chrono::{Datelike, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
-use eframe::egui::{
-    self, pos2, vec2, Align2, Color32 as C, Pos2, Rect, Response, ScrollArea, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, UiBuilder,
-};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -405,7 +405,7 @@ impl Calendar {
         let test_label = tr("测试提醒");
         let today_width = text_width(ui, &today_label, 11.5) + 20.;
         let test_width = text_width(ui, &test_label, 11.5) + 20.;
-        let tx = right - 34. - today_width;
+        let tx = right - if w >= 570. { 96. } else { 34. } - today_width;
         if button(
             ui,
             "calendar-today",
@@ -673,7 +673,7 @@ impl Calendar {
                 .frame(false)
                 .text_color(C::from_gray(242))
                 .hint_text(tr("输入待办事项，按回车添加..."))
-                .vertical_align(egui::Align::Center),
+                .vertical_align(crate::scene::Align::Center),
         );
         let valid = parse_time(&self.time);
         panel(
@@ -705,7 +705,7 @@ impl Calendar {
                 .text_color(C::from_gray(235))
                 .margin(0)
                 .frame(false)
-                .vertical_align(egui::Align::Center),
+                .vertical_align(crate::scene::Align::Center),
         );
         let timer = hit(
             ui,
@@ -717,12 +717,12 @@ impl Calendar {
         if timer.clicked() {
             ui.memory_mut(|m| m.toggle_popup(id));
         }
-        egui::popup_above_or_below_widget(
+        crate::scene::popup_above_or_below_widget(
             ui,
             id,
             &timer,
-            egui::AboveOrBelow::Above,
-            egui::PopupCloseBehavior::CloseOnClickOutside,
+            crate::scene::AboveOrBelow::Above,
+            crate::scene::PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
                 let cur = parse_time(&self.time)
                     .filter(|s| !s.is_empty())
@@ -774,7 +774,7 @@ impl Calendar {
         );
         center_text(ui.painter(), submit.center(), add_text, 12., false, 255);
         let enter = (edit.lost_focus() || time_edit.lost_focus())
-            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            && ui.input(|i| i.key_pressed(crate::scene::Key::Enter));
         let mut action = None;
         let list = Rect::from_min_max(pos2(x, y + 70.), rect.max);
         if rows.is_empty() {
@@ -794,7 +794,7 @@ impl Calendar {
                 UiBuilder::new()
                     .id_salt(("todos", day))
                     .max_rect(list)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                    .layout(crate::scene::Layout::top_down(crate::scene::Align::Min)),
             );
             list_ui.set_clip_rect(ui.clip_rect().intersect(list));
             ScrollArea::vertical()
@@ -856,11 +856,11 @@ impl Calendar {
                         }
                         let p = r.left_center() + vec2(42., -size.y * 0.5);
                         if task.done {
-                            for line in &galley.rows {
+                            for line in galley.line_rects() {
                                 ui.painter().line_segment(
                                     [
-                                        p + line.rect.left_center().to_vec2(),
-                                        p + line.rect.right_center().to_vec2(),
+                                        p + line.left_center().to_vec2(),
+                                        p + line.right_center().to_vec2(),
                                     ],
                                     Stroke::new(1_f32, fg),
                                 );
@@ -996,7 +996,7 @@ impl Calendar {
             (5., 3.),
             (-5., 3.),
         ];
-        ui.painter().add(egui::Shape::line(
+        ui.painter().add(crate::scene::Shape::line(
             pts.map(|(dx, dy)| bell.center() + vec2(dx, dy)).to_vec(),
             Stroke::new(1.3_f32, color),
         ));
@@ -1117,7 +1117,7 @@ fn panel(ui: &Ui, rect: Rect, round: u8, fill: C, edge: C) {
 }
 fn shadow(ui: &Ui, rect: Rect, round: u8, y: i8, blur: u8, alpha: u8) {
     ui.painter().add(
-        egui::epaint::Shadow {
+        crate::scene::Shadow {
             offset: [0, y],
             blur,
             spread: 0,
@@ -1138,7 +1138,7 @@ fn cross(ui: &Ui, pos: Pos2, color: C) {
     }
 }
 fn check(ui: &Ui, p: Pos2, color: C) {
-    ui.painter().add(egui::Shape::line(
+    ui.painter().add(crate::scene::Shape::line(
         vec![p + vec2(-4., 0.), p + vec2(-1., 3.), p + vec2(4., -3.)],
         Stroke::new(2_f32, color),
     ));
@@ -1146,7 +1146,7 @@ fn check(ui: &Ui, p: Pos2, color: C) {
 fn clock_icon(ui: &Ui, p: Pos2, r: f32, color: C) {
     let stroke = Stroke::new(1_f32, color);
     ui.painter().circle_stroke(p, r, stroke);
-    ui.painter().add(egui::Shape::line(
+    ui.painter().add(crate::scene::Shape::line(
         vec![p - vec2(0., r * 0.55), p, p + vec2(r * 0.4, r * 0.24)],
         stroke,
     ));
@@ -1191,7 +1191,7 @@ fn dropdown(
         242,
     );
     let c = rect.right_center() - vec2(9., 0.);
-    ui.painter().add(egui::Shape::line(
+    ui.painter().add(crate::scene::Shape::line(
         vec![c - vec2(3.5, 1.5), c + vec2(0., 2.), c + vec2(3.5, -1.5)],
         Stroke::new(1.4_f32, C::WHITE),
     ));
@@ -1200,11 +1200,11 @@ fn dropdown(
         ui.memory_mut(|m| m.toggle_popup(id));
     }
     let mut result = selected;
-    egui::popup_below_widget(
+    crate::scene::popup_below_widget(
         ui,
         id,
         &response,
-        egui::PopupCloseBehavior::CloseOnClick,
+        crate::scene::PopupCloseBehavior::CloseOnClick,
         |ui| {
             ScrollArea::vertical()
                 .id_salt(name)
@@ -1213,7 +1213,7 @@ fn dropdown(
                     for n in values {
                         let r = ui.selectable_label(n == selected, format!("{n}{unit}"));
                         if response.clicked() && n == selected {
-                            r.scroll_to_me(Some(egui::Align::Center));
+                            r.scroll_to_me(Some(crate::scene::Align::Center));
                         }
                         if r.clicked() {
                             result = n;
@@ -1307,36 +1307,34 @@ mod tests {
         crate::library::tests::fixture(|dir| {
             let mut cal = Calendar::load(dir);
             cal.select("2024-02-10".parse().unwrap());
-            let ctx = egui::Context::default();
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.families.insert(
-                egui::FontFamily::Name("bold".into()),
-                fonts.families[&egui::FontFamily::Proportional].clone(),
-            );
-            ctx.set_fonts(fonts);
+            let ctx = crate::scene::Context::default();
             let screen = box_at(0., 0., 880., 760.);
             let run = |cal: &mut Calendar, events| {
-                let input = egui::RawInput {
+                let input = crate::scene::RawInput {
                     screen_rect: Some(screen),
                     events,
                     ..Default::default()
                 };
                 let _ = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE)
+                    crate::scene::CentralPanel::default()
+                        .frame(crate::scene::Frame::NONE)
                         .show(ctx, |ui| {
                             cal.ui(ui, screen);
                         });
                 });
             };
             let click = |pos| {
-                let button = |pressed| egui::Event::PointerButton {
+                let button = |pressed| crate::scene::Event::PointerButton {
                     pos,
-                    button: egui::PointerButton::Primary,
+                    button: crate::scene::PointerButton::Primary,
                     pressed,
-                    modifiers: egui::Modifiers::NONE,
+                    modifiers: crate::scene::Modifiers::NONE,
                 };
-                vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+                vec![
+                    crate::scene::Event::PointerMoved(pos),
+                    button(true),
+                    button(false),
+                ]
             };
             run(&mut cal, vec![]);
             run(&mut cal, click(pos2(800., 202.)));
@@ -1345,13 +1343,12 @@ mod tests {
             run(
                 &mut cal,
                 vec![
-                    egui::Event::Text("示例待办".to_owned()),
-                    egui::Event::Key {
-                        key: egui::Key::Enter,
-                        physical_key: None,
+                    crate::scene::Event::Text("示例待办".to_owned()),
+                    crate::scene::Event::Key {
+                        key: crate::scene::Key::Enter,
                         pressed: true,
                         repeat: false,
-                        modifiers: egui::Modifiers::NONE,
+                        modifiers: crate::scene::Modifiers::NONE,
                     },
                 ],
             );

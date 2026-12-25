@@ -3,18 +3,23 @@ mod calendar;
 mod dialogs;
 mod drawer;
 mod files;
+mod host;
 mod library;
+mod motion;
+mod notes;
 mod organize;
+mod paint;
 mod platform;
 mod preview;
 mod runtime;
+mod scene;
 mod search;
 mod settings;
 mod skin;
+mod theme;
 mod transfer;
-use egui::*;
+use crate::scene::*;
 use library::{Item, Library, Tag};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use skin::*;
 use std::{
@@ -50,6 +55,9 @@ struct Prefs {
     pinned: bool,
     bubble: [f32; 3],
     top_h: f32,
+    theme: usize,
+    reduce_motion: bool,
+    click_only: bool,
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -74,6 +82,9 @@ impl Default for Prefs {
             pinned: false,
             bubble: [0.; 3],
             top_h: 0.,
+            theme: 0,
+            reduce_motion: false,
+            click_only: false,
         }
     }
 }
@@ -187,6 +198,9 @@ impl Prefs {
         self.edge = self.edge.min(2);
         self.scope = self.scope.min(2);
         self.zone = self.zone.min(2);
+        if self.theme >= theme::NAMES.len() {
+            self.theme = 0;
+        }
         self.width = self.width.clamp(1, 40);
         self.delay = self.delay.min(2000);
         self.hide = self.hide.min(5000);
@@ -199,6 +213,8 @@ enum View {
     All,
     Untagged,
     Calendar,
+    Notes,
+    Settings,
     Tag(usize),
     Map(usize),
     Search,
@@ -348,6 +364,9 @@ impl PrefsSave {
 }
 
 struct App {
+    notes: notes::Notes,
+    theme_menu: Option<Rect>,
+    motion: motion::Panel,
     prefs: Prefs,
     prefs_save: PrefsSave,
     dir: PathBuf,
@@ -407,7 +426,7 @@ fn confirm_warning(title: &str, message: &str) -> bool {
         == rfd::MessageDialogResult::Ok
 }
 
-fn main() -> eframe::Result {
+fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let check = args
         .windows(2)
@@ -427,6 +446,15 @@ fn main() -> eframe::Result {
             eprintln!("Choose a new --check-ui folder");
             std::process::exit(2)
         }
+        let trace = folder.join("panic.log");
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = fs::write(
+                &trace,
+                format!("{info}\n{}", std::backtrace::Backtrace::force_capture()),
+            );
+            previous(info);
+        }));
     }
     let dir = if sandbox {
         check
@@ -493,137 +521,110 @@ fn main() -> eframe::Result {
     let shown = native.is_none()
         && !args.iter().any(|a| a == "--hidden")
         && (review || prefs.pinned || args.iter().any(|a| a == "--open") || sandbox);
-    let ico = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon.png")).unwrap();
-    let opts = eframe::NativeOptions {
-        dithering: false,
-        viewport: ViewportBuilder::default()
-            .with_title("Tuck In")
-            .with_position([0., 0.])
-            .with_inner_size([800., 650.])
-            .with_decorations(false)
-            .with_taskbar(false)
-            .with_transparent(true)
-            .with_mouse_passthrough(true)
-            .with_always_on_top()
-            .with_active(false)
-            .with_drag_and_drop(true)
-            .with_icon(ico),
-        persist_window: false,
-        vsync: true,
-        ..Default::default()
-    };
-    let result = eframe::run_native(
-        "Tuck In",
-        opts,
-        Box::new(move |cc| {
-            let hwnd = match cc.window_handle()?.as_raw() {
-                RawWindowHandle::Win32(h) => h.hwnd.get(),
-                _ => unreachable!(),
-            };
-            let ctx = &cc.egui_ctx;
-            fonts(ctx);
-            set_lang(prefs.lang);
-            let work = platform::monitor(false);
-            platform::place(hwnd, work);
-            platform::toggle_input(hwnd, true);
-            let calendar = calendar::Calendar::load(&dir);
-            let mut files = files::Files::default();
-            files.set_dir(&dir);
-            files.sync_groups(&mut library);
-            let mut info = library.load_error().map(|s| (s.to_owned(), Instant::now()));
-            if dir.join(UNSAVED_PREFS).is_file() && info.is_none() {
-                info = Some((
-                    "上次设置未保存，已关闭自动收纳并使用复制模式。".into(),
-                    Instant::now(),
-                ));
+    host::run(move |hwnd, ctx| {
+        set_lang(prefs.lang);
+        let work = platform::monitor(false);
+        platform::place(hwnd, work);
+        platform::toggle_input(hwnd, true);
+        let calendar = calendar::Calendar::load(&dir);
+        let mut files = files::Files::default();
+        files.set_dir(&dir);
+        files.sync_groups(&mut library);
+        let mut info = library.load_error().map(|s| (s.to_owned(), Instant::now()));
+        if dir.join(UNSAVED_PREFS).is_file() && info.is_none() {
+            info = Some((
+                "上次设置未保存，已关闭自动收纳并使用复制模式。".into(),
+                Instant::now(),
+            ));
+        }
+        if check.is_none() {
+            platform::watch_cursor(ctx.clone());
+        }
+        let tray = if sandbox && native.is_none() {
+            None
+        } else {
+            let mut tray = platform::Tray::new();
+            if !tray.hotkey(prefs.shortcut) {
+                info = Some(("Alt + Space 正被占用，可从托盘打开".into(), Instant::now()))
             }
-            if check.is_none() {
-                platform::watch_cursor(ctx.clone());
+            if !tray.ok {
+                info = Some(("托盘图标创建失败，请从设置退出".into(), Instant::now()))
             }
-            let tray = if sandbox && native.is_none() {
-                None
-            } else {
-                let mut tray = platform::Tray::new();
-                if !tray.hotkey(prefs.shortcut) {
-                    info = Some(("Alt + Space 正被占用，可从托盘打开".into(), Instant::now()))
-                }
-                if !tray.ok {
-                    info = Some(("托盘图标创建失败，请从设置退出".into(), Instant::now()))
-                }
-                Some(tray)
-            };
+            Some(tray)
+        };
 
-            let now = Instant::now();
-            let shot = check.map(|folder| Shot {
-                folder,
-                stage: 0,
-                count: 0,
-                start: now,
-                stage_start: now,
-            });
-            let mut app = App {
-                prefs,
-                prefs_save: PrefsSave::default(),
-                dir: dir.clone(),
-                sandbox,
-                hwnd,
-                work,
-                tray,
-                pass: true,
-                icons: Icons::new(ctx),
-                library,
-                tag_counts: None,
-                metadata: runtime::MetadataRefresh::default(),
-                directory: runtime::DirectoryReads::default(),
-                listed: None,
-                search: search::Search::new(&dir),
-                calendar,
-                files,
-                query: String::new(),
-                view: View::None,
-                items: vec![],
-                path: vec![],
-                show: shown,
-                anim_at: now,
-                anim_from: 0.,
-                amount: 0.,
-                entered: None,
-                left: None,
-                grace: now + Duration::from_secs(3),
-                target: 132.,
-                beak: 132.,
-                hover: None,
-                preview_left: None,
-                drag_tag: None,
-                drop_tag: None,
-                drop_folder: None,
-                recycling: None,
-                new_folder: None,
-                drag_finished: false,
-                settings: false,
-                editor: None,
-                tag_scan: None,
-                organize: None,
-                transfer: None,
-                info,
-                last_poll: now,
-                watch: Watch::default(),
-                shot,
-                focus_search: false,
-            };
-            if app.shot.is_none() {
-                app.metadata.restart(&app.library.items);
+        let now = Instant::now();
+        let shot = check.map(|folder| Shot {
+            folder,
+            stage: 0,
+            count: 0,
+            start: now,
+            stage_start: now,
+        });
+        let mut app = App {
+            notes: notes::Notes::load(&dir),
+            theme_menu: None,
+            motion: motion::Panel::default(),
+            prefs,
+            prefs_save: PrefsSave::default(),
+            dir: dir.clone(),
+            sandbox,
+            hwnd,
+            work,
+            tray,
+            pass: true,
+            icons: Icons::new(ctx),
+            library,
+            tag_counts: None,
+            metadata: runtime::MetadataRefresh::default(),
+            directory: runtime::DirectoryReads::default(),
+            listed: None,
+            search: search::Search::new(&dir),
+            calendar,
+            files,
+            query: String::new(),
+            view: View::None,
+            items: vec![],
+            path: vec![],
+            show: shown,
+            anim_at: now,
+            anim_from: 0.,
+            amount: 0.,
+            entered: None,
+            left: None,
+            grace: now + Duration::from_secs(3),
+            target: 132.,
+            beak: 132.,
+            hover: None,
+            preview_left: None,
+            drag_tag: None,
+            drop_tag: None,
+            drop_folder: None,
+            recycling: None,
+            new_folder: None,
+            drag_finished: false,
+            settings: false,
+            editor: None,
+            tag_scan: None,
+            organize: None,
+            transfer: None,
+            info,
+            last_poll: now,
+            watch: Watch::default(),
+            shot,
+            focus_search: false,
+        };
+        if app.shot.is_none() {
+            app.metadata.restart(&app.library.items);
+        }
+        if review && shown {
+            app.organize_dialog();
+            if let Some(sheet) = &mut app.organize {
+                sheet.review_only();
             }
-            if review && shown {
-                app.organize_dialog();
-                if let Some(sheet) = &mut app.organize {
-                    sheet.review_only();
-                }
-            }
-            Ok(Box::new(app))
-        }),
-    );
-    result
+        }
+        app
+    })
 }
 fn samples(lib: &mut Library) {
     lib.items.clear();
@@ -712,25 +713,7 @@ fn easing(t: f32, open: bool) -> f32 {
     } else {
         (0.32, 0., 0.2, 1.)
     };
-    let curve = |a: f32, b: f32, s: f32| {
-        3. * (1. - s).powi(2) * s * a + 3. * (1. - s) * s * s * b + s.powi(3)
-    };
-    let (mut l, mut h) = (0., 1.);
-    for _ in 0..15 {
-        let m = (l + h) / 2.;
-        if curve(x1, x2, m) < t {
-            l = m
-        } else {
-            h = m
-        }
-    }
-    if t >= 1. {
-        1.
-    } else if t <= 0. {
-        0.
-    } else {
-        curve(y1, y2, (l + h) / 2.)
-    }
+    motion::bezier(t, x1, y1, x2, y2)
 }
 fn trigger(s: Rect, c: &Prefs) -> Rect {
     let mut zone = s;
@@ -762,6 +745,7 @@ impl App {
         self.info = Some((s.to_string(), Instant::now()));
     }
     fn close_panel(&mut self) {
+        self.theme_menu = None;
         self.search.leave_results();
         self.tag_counts = None;
         self.view = View::None;
@@ -963,28 +947,28 @@ impl App {
                 rect((w - width) / 2., 166., width, bh),
             )
         } else {
-            let max = (w - 326.).max(240.);
+            let max = (w - 316.).max(240.);
             let bw = if bw > 0. {
                 bw.max(460.).min(max)
             } else {
-                max.min(1080.)
+                max.min(916.)
             };
             (
                 rect(
                     if edge == 0 {
-                        10. - 300. * d
+                        14. - 300. * d
                     } else {
-                        w - 284. + 300. * d
+                        w - 280. + 300. * d
                     },
-                    14.,
-                    274.,
-                    h - 28.,
+                    21.,
+                    266.,
+                    h - 42.,
                 ),
                 rect(
-                    if edge == 0 { 306. } else { w - 306. - bw },
-                    22.,
+                    if edge == 0 { 298. } else { w - 298. - bw },
+                    21.,
                     bw,
-                    h - 44.,
+                    h - 42.,
                 ),
             )
         }
@@ -1041,14 +1025,54 @@ impl App {
             return;
         }
         let edge = self.prefs.edge;
-        if (self.target - self.beak).abs() < 0.4 {
+        if theme::reduced() || (self.target - self.beak).abs() < 0.4 {
             self.beak = self.target
         } else {
             self.beak += (self.target - self.beak) * 0.24;
             ui.ctx().request_repaint();
         }
         bubble(ui.painter(), r, edge, self.beak);
-        if self.view == View::Calendar {
+        if self.view == View::Settings {
+            self.settings_ui(ui, r);
+            self.resize(ui, r);
+            return;
+        }
+        let mut content = r;
+        if self.view.search_results(&self.path) && !self.files.active() {
+            let (offset, open) = self.notes.results(ui, r, &self.query);
+            if open {
+                self.select(View::Notes, 258.);
+                return;
+            }
+            content.min.y += offset;
+        }
+        if self.view != View::Notes && r.width() >= 570. && !self.files.active() {
+            let slot = rect(content.right() - 107., content.top() + 11., 54., 30.);
+            let h = hit(ui, slot, "panel-theme");
+            let pal = theme::get();
+            let ink = ui.painter().literal();
+            if h.hovered() {
+                ink.rect_filled(slot, 9, pal.wash);
+            }
+            ink.circle_filled(slot.left_center() + vec2(10., 0.), 5., pal.accent);
+            ink.text(
+                slot.left_center() + vec2(20., 0.),
+                Align2::LEFT_CENTER,
+                "主题",
+                font(12., true),
+                pal.sub,
+            );
+            if h.clicked() {
+                self.theme_menu = Some(slot)
+            }
+        }
+        if self.view == View::Notes {
+            match self.notes.ui(ui, r) {
+                notes::Action::Close => self.close_panel(),
+                notes::Action::Theme(anchor) => self.theme_menu = Some(anchor),
+                notes::Action::None => {}
+            }
+        } else if self.view == View::Calendar {
             if self.calendar.ui(ui, r) {
                 self.close_panel()
             }
@@ -1088,7 +1112,7 @@ impl App {
                 .configure(linked, self.prefs.subfolders, &self.query, &status, loading);
             if let Some(act) = self.files.ui(
                 ui,
-                r,
+                content,
                 &title,
                 &self.items,
                 &self.library,
@@ -1121,6 +1145,34 @@ mod prefs_tests {
         Prefs::load(dir, |_| panic!("unexpected recovery prompt"))
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn each_theme_persists_and_legacy_vault_options_are_unchanged() {
+        library::tests::fixture(|dir| {
+            let path = dir.join("settings.json");
+            fs::write(
+                &path,
+                br#"{"copy":true,"watch":true,"pinned":true,"bubble":[815.0,701.0,550.0]}"#,
+            )
+            .unwrap();
+            let mut prefs = read_settings(dir);
+            assert_eq!(prefs.theme, 0);
+            assert!(!prefs.reduce_motion && !prefs.click_only);
+            for i in 0..4 {
+                prefs.theme = i;
+                prefs.reduce_motion = i % 2 == 1;
+                prefs.click_only = i > 1;
+                prefs.write(dir).unwrap();
+                let restored = read_settings(dir);
+                assert_eq!(prefs, restored);
+                assert!(restored.copy && restored.watch && restored.pinned);
+                assert_eq!(restored.bubble, [815., 701., 550.]);
+            }
+            prefs.theme = usize::MAX;
+            prefs.validate();
+            assert_eq!(prefs.theme, 0);
+        })
     }
 
     #[test]

@@ -1,16 +1,29 @@
 # Tuck In · Rust 版
 
-**把常用文件夹放在屏幕边缘。** 鼠标移到左侧，展开抽屉。悬停看文件，按空格看内容，拖到文件夹里完成归档。
+**把常用文件夹和便签放在屏幕边缘。** 鼠标移到左侧，展开抽屉。按空格预览文件，拖到文件夹里归档，或悬停「便签」随手记一笔。
 
-[下载 v1.6.24 · Windows x64 便携包](https://github.com/Kiasma1/tuck-in-rust/releases/download/v1.6.24/Tuck-In-Rust-1.6.24-win-x64.zip) · [发布说明与校验值](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.24) · [从源码构建](#从源码构建) · [反馈问题](https://github.com/Kiasma1/tuck-in-rust/issues)
+[下载 v2.0.0 · Windows x64 便携包](https://github.com/Kiasma1/tuck-in-rust/releases/download/v2.0.0/Tuck-In-Rust-2.0.0-win-x64.zip) · [发布说明与校验值](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v2.0.0) · [升级与回退](#从-1624-升级或回退) · [从源码构建](#从源码构建) · [反馈问题](https://github.com/Kiasma1/tuck-in-rust/issues)
 
-本项目是 [Rain0916/tuck-in（进来）](https://github.com/Rain0916/tuck-in) 的**非官方 Windows 重写版**。界面设计和交互以 [上游 1.6.0](https://github.com/Rain0916/tuck-in/tree/82242761b8a3545d30422a16fe34dbd249272fc5) 为基础，使用 Rust、egui 和 Windows 系统接口重新实现。感谢 **Rain0916** 开源原作及图标、图形和翻译资源。两个项目独立维护，版本号各自演进。
+需要 **Windows x64** 和支持 **Direct3D 11** 的显卡驱动。解压即可运行，无需安装 Rust、Node.js 或 Electron。
 
-![Tuck In Rust 1.6.12 的左侧标签抽屉和右侧小窗视图，展示样例文档、图片和网页](assets/files-view.png)
+![Tuck In 2.0.0 晴屿主题，左侧抽屉展开右侧便签面板](assets/notes-sky.png)
+
+查看其他主题　[石墨](assets/notes-graphite.png) · [茶笺](assets/notes-tea.png) · [暮色](assets/notes-dusk.png)
+
+本项目是 [Rain0916/tuck-in（进来）](https://github.com/Rain0916/tuck-in) 的**非官方 Windows 重写版**。界面设计和交互以 [上游 1.6.0](https://github.com/Rain0916/tuck-in/tree/82242761b8a3545d30422a16fe34dbd249272fc5) 为基础，2.0.0 的界面、输入和动画由 Rust 与 GPUI 驱动，托盘、文件操作及系统集成继续使用 Windows 系统接口。感谢 **Rain0916** 开源原作及图标、图形和翻译资源。两个项目独立维护，版本号各自演进。
+
+## 2.0.0 新功能
+
+整个界面已迁移到 GPUI 0.3.0。抽屉和右侧面板共用一个透明窗口，背景透出自己的桌面。升级后继续使用原来的收纳箱、标签、映射目录和提醒。
+
+- **便签**　将鼠标移到左栏「万年历」下方的「便签」。点击「新建便签」或按 `N`，输入标题，按回车进入正文，按 `Ctrl + Enter` 保存。编辑时可移开鼠标，按 `Esc` 会放弃本次编辑。
+- **找回与整理**　可为便签设色、置顶、复制，使用清单逐项勾选。在「最近删除」还原误删的便签。便签中按 `Ctrl + F` 过滤内容。`Ctrl + K` 打开全局搜索，输入关键词后点左栏「在便签中搜索」。
+- **全局主题**　在「偏好设置 → 外观与交互」选择晴屿（默认）、石墨、茶笺或暮色。抽屉、文件、便签、日历和设置会一起换色。
+- **展开与动画**　开启「仅点击时展开」可以避免路过时误触，拖着文件悬停仍可展开目标。希望减少动画时，开启「减少动态效果」。系统禁用动画时优先遵从系统。
 
 ## 第一次使用
 
-1. 下载并解压上方的 ZIP，双击 **Tuck In.exe**。程序默认收在系统托盘里。需要 Windows x64 和支持 OpenGL 的显卡驱动，无需安装 Rust、Node.js 或 Electron。
+1. 下载并解压上方的 ZIP，双击 **Tuck In.exe**。程序默认收在系统托盘里。已有旧版时请先[按升级步骤切换](#从-1624-升级或回退)。
 2. 把鼠标移到屏幕左边缘中段，或按 <kbd>Alt</kbd> + <kbd>Space</kbd>。如果快捷键被占用，单击托盘图标也能唤出抽屉。
 3. 先在 **映射文件夹** 旁点 **＋**，选一个已有目录。悬停目录名，在右侧浏览文件。添加映射会保留文件原位。
 4. 把鼠标移到文件上，按 <kbd>Space</kbd> 预览，再按一次或按 <kbd>Esc</kbd> 关闭。双击打开文件或进入子文件夹。
@@ -85,7 +98,9 @@
 - **建文件夹**　在映射目录或已打开的子文件夹里，点右上角「新建文件夹」或右键空白处。确认后会在当前磁盘目录创建文件夹。
 
 <details>
-<summary>查看重新扫描和颜色标记的实际界面</summary>
+<summary>查看 1.6 系列的历史界面，2.0.0 已更换外观</summary>
+
+![1.6.12 的左侧标签抽屉和右侧小窗视图](assets/files-view.png)
 
 ![重新扫描标签，逐项确认原标签与新标签](assets/tag-rescan.png)
 
@@ -118,11 +133,22 @@
 | --- | --- |
 | 收纳的实际文件 | 默认在 Windows「文档」下的 `DeskTag收纳箱`，可点「换目录」切换。 |
 | 配置、分类、颜色、还原记录、提醒和搜索缓存 | `%LOCALAPPDATA%\TuckInRust` |
+| 便签、草稿和最近删除的便签 | `%LOCALAPPDATA%\TuckInRust\notes.json` |
 | 图片和网页缩略图 | `%LOCALAPPDATA%\TuckInRust\preview-cache-v1`，上限 256 MiB，包含缩略图及路径。退出程序后可单独清理。 |
 
 **从上游版切换**　两个版本的默认收纳目录同名，索引独立，Rust 版不会自动导入上游记录。已有上游文件时，第一次使用请先用「换目录」指定空文件夹。换目录会切换索引，旧文件保留原位。
 
 **备份**　先从托盘退出，再备份上表中的数据目录和实际收纳文件夹。映射或按原路径收录的文件需在原位置另行备份。导出的设置含映射路径，不含文件、颜色和还原记录，请勿直接贴到公开 Issue。
+
+### 从 1.6.24 升级或回退
+
+1. 处理完中断提示，从托盘退出 1.6.24。两个版本共用单实例锁，旧版还在运行时，双击新版只会唤醒旧版。
+2. 备份旧程序、数据目录和实际文件。把 2.0.0 解压到原安装位置，保留 `Tuck In.exe` 的路径和文件名，以便沿用开机启动入口。
+3. 双击启动，在「偏好设置」顶部确认版本为 **2.0.0**。核对收纳箱、标签和映射目录，无需重新导入或整理桌面。若换了安装位置，请在新版里关闭并重新打开原先启用的「开机启动」。
+
+**回退到 [1.6.24](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.24)**　先退出 2.0.0，另存当前数据目录，再将旧程序放回同一路径并启动。1.6.24 无法显示便签，请保留 `notes.json`。升级后若移动过文件，请勿用升级前的索引覆盖当前索引，以免记录与实际位置不一致。
+
+### 设置与旧版兼容
 
 **导入设置**　导出和导入前的自动备份都会先检查可读性。旧版 `~$Draft` 等名称可保留为虚拟标签，若要按标签建目录，请先改名。导入的规则排在前面。各收纳箱仍在使用的本地标签会保留，名称仅大小写不同的标签统一使用导入时的写法。导入前先备份原配置，再关闭自动收纳，最后应用新规则。如果导入中断，恢复后请先核对设置，再决定是否重新开启自动收纳。标签编辑和导入导出统一按 Unicode 小写判重。
 
@@ -134,7 +160,7 @@
 
 **外部恢复与文件身份**　恢复备份前请先退出托盘程序。若索引、日历或分组文件在运行期间被改写，保存时发现冲突会保留磁盘数据，请重启核对。移动或回收成功后，其他收纳箱内指向原位置的标签引用也会移除。复制或取消时保留这些引用。新建文件夹遇到缺失项目留下的旧名称时，请使用提示中的可用名称。
 
-**升级或回退**　先在新版处理完中断提示，再退出正在运行的版本，备份程序和数据，解压替换。回退到 1.6.18 或更早版本前，还要完成新版本的外部拖动、回收和应用分组核对，旧版本无法识别这些待处理记录。1.6.15 及更早的版本无法读取 1.6.18 尚未完成的拖动移动和还原记录，请先用新版完成核对。1.6.12 不识别新版的文件标识和待完成记录，用旧版保存索引会丢失这些信息。保留原路径和文件名有助于沿用开机启动设置。重复启动只会唤醒旧进程，可在抽屉左上角确认版本。回退到 1.6.9 前请保留新版索引副本，以免丢失颜色记录。
+**回退到更早版本**　回退到 1.6.18 或更早版本前，还要完成新版本的外部拖动、回收和应用分组核对，旧版本无法识别这些待处理记录。1.6.15 及更早的版本无法读取 1.6.18 尚未完成的拖动移动和还原记录，请先用新版完成核对。1.6.12 不识别新版的文件标识和待完成记录，用旧版保存索引会丢失这些信息。回退到 1.6.9 前请保留新版索引副本，以免丢失颜色记录。
 
 <details>
 <summary>命令行启动方式（PowerShell）</summary>
@@ -152,7 +178,7 @@
 & '.\Tuck In.exe' --sandbox
 ```
 
-试用模式使用 `%TEMP%\TuckInRust-Sandbox\data`，关闭托盘和全局热键，并限制外部文件收纳。它只用于试用界面，无法隔离不可信程序。
+试用模式使用 `%TEMP%\TuckInRust-Sandbox\data`，关闭托盘和全局热键，并限制外部文件收纳。试用结束后，在「偏好设置」底部点「退出」。临时目录可能被系统清空，试用时请使用样例文件和临时便签。它只用于试用界面，无法隔离不可信程序。
 
 </details>
 
@@ -181,6 +207,8 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 
 ### 检查与测试
 
+2.0.0 发布验证通过了 279 项常规测试、14 项专项测试（含基准）和 1 项隐藏桌面集成测试。该集成测试覆盖 44 个界面场景。下方命令先跑常规检查，专项和界面回归需按各自条件单独执行。
+
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --locked --release --all-targets --target x86_64-pc-windows-msvc -- -D warnings
@@ -190,12 +218,16 @@ cargo test --locked --release --target x86_64-pc-windows-msvc --bin tuck-in --te
 <details>
 <summary>窗口、托盘、浏览器、文件操作与模型检查</summary>
 
-[界面场景清单](src/visual_cases.rs) 由程序和测试共用。常规测试会检查 37 个场景的唯一性、缺失和错序。窗口测试还会核对实际事件、截图和尺寸。
+[界面场景清单](src/visual_cases.rs) 由程序和测试共用。常规测试会检查 44 个场景的唯一性、缺失和错序。窗口测试还会核对实际事件、截图和尺寸。
 
-窗口测试需要可交互的 Windows 桌面。测试使用独立目录和生成的样例文件，捕获应用自己的画面。默认运行 Cargo 编译的程序。如果要核对便携包，可先将环境变量 `TUCK_IN_EXE` 设为解压后 EXE 的绝对路径。
+界面回归在独立的 Windows 隐藏桌面运行，使用新的临时目录和生成的样例文件。截图只捕获应用自己的画面。创建隐藏桌面失败时测试会停止。托盘专项会在当前桌面创建测试窗口和托盘图标，需单独安排。默认运行 Cargo 编译的程序。如果要核对便携包，可先将环境变量 `TUCK_IN_EXE` 设为解压后 EXE 的绝对路径。
 
 ```powershell
-cargo test --locked --release --target x86_64-pc-windows-msvc --test native --test visual -- --ignored --nocapture --test-threads=1
+# 后台验收 44 个界面状态
+cargo test --locked --release --target x86_64-pc-windows-msvc --test visual -- --ignored --nocapture --test-threads=1
+
+# 需要独立的交互式 Windows 测试会话，检查托盘、窗口穿透与退出
+cargo test --locked --release --target x86_64-pc-windows-msvc --test native -- --ignored --nocapture --test-threads=1
 
 # 需要本机 Chrome 或 Edge
 cargo test --locked --release --bin tuck-in -- --ignored --test-threads=1 html_css_thumbnail_ html_blank_render_reports_status reused_web_thumbnail_survives_restart repeated_travel_journal_captures_show_real_content
@@ -220,14 +252,16 @@ z3 tests/invariants.smt2
 ### 已知限制
 
 - 界面截图使用测试生成的样例文件。字体、描边、阴影和半透明效果与上游存在差异，部分新增提示只提供中文。
-- 窗口测试包含模拟拖放。跨应用拖放、多屏混合缩放和不同解码器的实际播放效果仍需更多环境验证。
+- 系统负载较高时，HTML 静态截图偶尔超时，卡片可能只显示文字。等负载降低后按空格打开预览，点「重试」。
+- 窗口测试包含模拟拖放。跨应用拖放、多屏混合缩放、中文输入法候选框和不同解码器的实际播放效果仍需更多环境验证。
 - 反馈 Rust 版问题请到[本仓库 Issues](https://github.com/Kiasma1/tuck-in-rust/issues)，附 Windows 版本、显示缩放、应用版本和复现步骤。分享截图前请遮住私人文件名及路径。
 
 ## 版本记录
 
 | 版本 | 主要变化 |
 | --- | --- |
-| **[1.6.24](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.24)** | 搜索期间区分加载和无匹配。视频小窗按显示需求减少像素转换，统一媒体格式与备用图标。包含 1.6.22 和 1.6.23 的文件保护、后台收纳与预览改进。 |
+| **[2.0.0](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v2.0.0)** | 全部界面迁移至 GPUI。新增本地便签、清单、四套全局主题、仅点击时展开和减少动态效果。沿用 1.6.24 的设置与收纳数据。 |
+| [1.6.24](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.24) | 搜索期间区分加载和无匹配。视频小窗按显示需求减少像素转换，统一媒体格式与备用图标。包含 1.6.22 和 1.6.23 的文件保护、后台收纳与预览改进。 |
 | [1.6.23](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.23) | 自动收纳改为后台扫描，切换映射目录时停止过期任务。标签重扫确认前复核文件。网页截图失败后可手动重试，目录预览标明截断和读取错误。 |
 | [1.6.22](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.22) | 整理桌面时，无法确认公共桌面范围的项目默认不勾选。移动前核对目标目录，回收前核对明确选中的子项。保护外部恢复的索引、分组和待办。搜索选区消失后需要重新选择。 |
 | [1.6.21](https://github.com/Kiasma1/tuck-in-rust/releases/tag/v1.6.21) | 包含 1.6.19 和 1.6.20 两轮修复。加强拖动、回收和自动收纳保护，修复搜索补位、应用分组、照片方向、预览重试及播放中断。启动和切换收纳箱时优先显示本地记录，文件信息由后台核对。 |

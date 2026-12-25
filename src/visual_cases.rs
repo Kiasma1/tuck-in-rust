@@ -1,5 +1,5 @@
 // Stage order for --check-ui and the portable build verification.
-pub(super) const CASES: [&str; 37] = [
+pub(super) const CASES: [&str; 44] = [
     "drawer",
     "files",
     "calendar",
@@ -37,4 +37,11 @@ pub(super) const CASES: [&str; 37] = [
     "mapped-new-folder",
     "nested-new-folder",
     "mapped-file-colors",
+    "notes-sky",
+    "notes-graphite",
+    "notes-tea",
+    "notes-dusk",
+    "note-hover",
+    "note-editor",
+    "note-saved",
 ];

@@ -17,7 +17,11 @@ impl raw_window_handle::HasWindowHandle for App {
                 .ok_or(raw_window_handle::HandleError::Unavailable)?,
         );
         // The frame owns this HWND for the lifetime of the modal, synchronous dialog.
-        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(RawWindowHandle::Win32(raw)) })
+        Ok(unsafe {
+            raw_window_handle::WindowHandle::borrow_raw(raw_window_handle::RawWindowHandle::Win32(
+                raw,
+            ))
+        })
     }
 }
 
@@ -569,7 +573,7 @@ impl App {
         };
         let mut confirmed = false;
         let mut cancel = false;
-        egui::Modal::new(Id::new("recycle-confirm"))
+        crate::scene::Modal::new(Id::new("recycle-confirm"))
             .frame(
                 Frame::NONE
                     .fill(Color32::from_gray(35))
@@ -1227,11 +1231,15 @@ impl App {
             &self.library.mappings,
             &self.icons,
             self.prefs_save.failed(),
+            !self.settings,
         ) else {
             return;
         };
         match action {
             Close => {
+                if self.view == View::Settings {
+                    self.close_panel()
+                }
                 self.settings = false;
                 self.grace = Instant::now() + Duration::from_secs(1)
             }

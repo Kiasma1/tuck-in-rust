@@ -4,7 +4,7 @@
 //! record, so a collision cannot show one file's preview under another name.
 
 use super::Decoded;
-use egui::ColorImage;
+use crate::scene::ColorImage;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ImageEncoder, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
@@ -495,7 +495,7 @@ fn remove_owned(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::Color32;
+    use crate::scene::Color32;
     use std::{fs::FileTimes, time::Duration};
 
     #[test]

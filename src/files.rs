@@ -1,11 +1,11 @@
 //! The file browser, including list, grid, global results and Quick Look.
+use crate::scene::*;
 use crate::skin::{font, gray};
 use crate::{
     library::{FileColor, Item, Library, Tag},
     preview::{app, ext, Cache, Content, Priority},
     tr,
 };
-use egui::*;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -596,6 +596,8 @@ fn thumbnail(p: &Painter, r: Rect, item: &Item, data: Option<&Content>, large: b
     let e = label(item);
     let media = crate::preview::media_kind(&e);
     if let Some(Content::Sheet(rows)) = data {
+        let literal = p.literal();
+        let p = &literal;
         let bounds = Rect::from_center_size(mid, r.size() * vec2(0.84, 0.82));
         p.rect_filled(bounds, 5, gray(239));
         let pp = p.with_clip_rect(bounds);
@@ -637,6 +639,8 @@ fn thumbnail(p: &Painter, r: Rect, item: &Item, data: Option<&Content>, large: b
             }
         }
     } else if let Some(Content::Text(s)) = data {
+        let literal = p.literal();
+        let p = &literal;
         let paper = Rect::from_center_size(mid, r.size() * vec2(0.66, 0.84));
         p.rect_filled(paper, 5, Color32::from_rgb(236, 236, 234));
         let d = if tiny { 5. } else { 12. };
@@ -937,14 +941,14 @@ impl Files {
     ) -> f32 {
         let p = ui.painter();
         let can_create = !search && (self.linked || back) && !self.directory.blocked();
-        let narrow = !search && r.width() < if can_create { 820. } else { 735. };
+        let narrow = !search && r.width() < if can_create { 882. } else { 797. };
         let y = r.top() + 26.;
         let bar_y = if narrow { y + 33. } else { y };
         let mut x = r.right() - 16.;
         if button(ui, rect(x - 29., y - 13., 29., 26.), "×", false) {
             self.action = Some(Action::Close)
         }
-        x -= 34.;
+        x -= if r.width() >= 570. { 96. } else { 34. };
         let add = tr(if search {
             "刷新索引"
         } else {
@@ -1360,24 +1364,26 @@ impl Files {
         }
         let list = self.mode == Mode::List;
         if !apps || selected || hover {
-            shape(
-                p,
+            let colors = crate::theme::get();
+            p.literal().rect(
                 r,
-                if list { 10 } else { 11 },
-                gray(if selected {
-                    40
-                } else if hover && (list || apps) {
-                    35
+                if list {
+                    10
                 } else {
-                    26
-                }),
-                gray(if selected {
-                    174
-                } else if hover {
-                    84
-                } else {
-                    47
-                }),
+                    crate::theme::card_radius()
+                },
+                if selected { colors.soft } else { colors.paper },
+                (
+                    if selected { 2. } else { 1. },
+                    if selected {
+                        colors.accent
+                    } else if hover {
+                        colors.sub
+                    } else {
+                        colors.line
+                    },
+                ),
+                StrokeKind::Inside,
             );
         }
         let thumb = if list {
@@ -1500,7 +1506,7 @@ impl Files {
             let badge = rect(thumb.right() - sw - 7., thumb.bottom() - 21., sw, 15.);
             if !(inline || hover && crate::preview::html(&ent.path)) {
                 p.rect_filled(badge, 4, Color32::from_black_alpha(181));
-                center(p, badge.center(), kind, 9.5, gray(214), true);
+                center(&p.literal(), badge.center(), kind, 9.5, gray(248), true);
             }
             let side = if self.mode == Mode::Small { 9. } else { 11. };
             clipped(
@@ -1717,7 +1723,7 @@ impl Files {
         } else {
             PanelDrop::Blocked
         };
-        // Raw egui input is shared even when a modal has disabled this panel.
+        // Raw the scene input is shared even when a modal has disabled this panel.
         let enabled = ui.is_enabled()
             && !lost_selection
             && self.look.is_none()
@@ -2131,9 +2137,7 @@ impl Files {
                     self.action = Some(Action::Tag(self.drag_paths.clone(), target.clone()));
                 }
             } else if let Some(pos) = pointer {
-                let p = ui
-                    .ctx()
-                    .layer_painter(LayerId::new(Order::Tooltip, Id::new("tag-drag")));
+                let p = Painter::new(ui.ctx().clone(), ui.ctx().screen_rect());
                 if self.drag_area.is_some_and(|r| !r.contains(pos))
                     && ui.input(|i| i.pointer.primary_down())
                 {
@@ -2979,7 +2983,6 @@ mod tests {
             modifiers,
             events: vec![Event::Key {
                 key,
-                physical_key: None,
                 pressed: true,
                 repeat: false,
                 modifiers,
@@ -3000,14 +3003,7 @@ mod tests {
     }
 
     fn panel_context() -> Context {
-        let ctx = Context::default();
-        let mut fonts = FontDefinitions::default();
-        fonts.families.insert(
-            FontFamily::Name("bold".into()),
-            fonts.families[&FontFamily::Proportional].clone(),
-        );
-        ctx.set_fonts(fonts);
-        ctx
+        Context::default()
     }
 
     #[test]
@@ -3111,7 +3107,6 @@ mod tests {
                         if !pressed {
                             input.dropped_files.push(DroppedFile {
                                 path: Some("source".into()),
-                                ..Default::default()
                             });
                         }
                     } else {

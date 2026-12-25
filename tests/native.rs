@@ -11,10 +11,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM},
+    Foundation::{HWND, LPARAM, POINT, RECT},
     UI::WindowsAndMessaging::{
-        EnumWindows, GetPropW, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
-        IsWindowVisible, PostMessageW, GWL_EXSTYLE, WM_APP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        EnumWindows, GetAncestor, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WindowFromPoint, GA_ROOT,
+        GWL_EXSTYLE, WM_APP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     },
 };
 
@@ -30,6 +31,31 @@ struct Windows {
 fn owned(hwnd: HWND, pid: u32) -> bool {
     let mut owner = 0;
     !hwnd.is_null() && unsafe { GetWindowThreadProcessId(hwnd, &mut owner) } != 0 && owner == pid
+}
+
+// Probe the actual window under the settings panel without moving the user's
+// pointer or sending clicks. Adjacent samples tolerate a small floating window.
+fn overlay_hits(main: HWND) -> Option<usize> {
+    let mut bounds = RECT::default();
+    if unsafe { GetWindowRect(main, &mut bounds) } == 0
+        || bounds.right <= bounds.left
+        || bounds.bottom <= bounds.top
+    {
+        return None;
+    }
+    let x = bounds.left + (bounds.right - bounds.left) / 2;
+    let y = bounds.top + (bounds.bottom - bounds.top) / 2;
+    let mut hits = 0;
+    for offset in [0, -68, 68] {
+        let target = unsafe { WindowFromPoint(POINT { x: x + offset, y }) };
+        if target.is_null() {
+            return None;
+        }
+        if target == main || unsafe { GetAncestor(target, GA_ROOT) } == main {
+            hits += 1;
+        }
+    }
+    Some(hits)
 }
 
 unsafe extern "system" fn find_window(hwnd: HWND, ptr: LPARAM) -> i32 {
@@ -145,19 +171,22 @@ impl Instance {
             let ex = unsafe { GetWindowLongPtrW(w.main, GWL_EXSTYLE) } as u32;
             let open = !unsafe { GetPropW(w.main, marker.as_ptr()) }.is_null();
             let pass = ex & WS_EX_TRANSPARENT != 0;
+            let hits = passthrough.and_then(|_| overlay_hits(w.main));
             let ok = visible
                 && ex & WS_EX_TOPMOST != 0
                 && open == expanded
-                && passthrough.is_none_or(|v| pass == v);
+                && passthrough.is_none_or(|v| {
+                    pass == v && hits.is_some_and(|n| if v { n == 0 } else { n >= 2 })
+                });
             consecutive = if ok { consecutive + 1 } else { 0 };
             if consecutive >= 4 {
                 println!(
-                    "{stage}: visible={visible} expanded={open} passthrough={pass} exstyle={ex:#x}"
+                    "{stage}: visible={visible} expanded={open} passthrough={pass} hits={hits:?} exstyle={ex:#x}"
                 );
                 return;
             }
             assert!(start.elapsed() < Duration::from_secs(8),
-                "{stage} timed out: visible={visible} expanded={open} passthrough={pass} exstyle={ex:#x}");
+                "{stage} timed out: visible={visible} expanded={open} passthrough={pass} hits={hits:?} exstyle={ex:#x}");
             thread::sleep(STEP);
         }
     }

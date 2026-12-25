@@ -1,4 +1,4 @@
-use egui::*;
+use crate::scene::*;
 use std::{
     collections::HashMap,
     sync::{
@@ -63,62 +63,6 @@ pub fn tr(s: &str) -> String {
     });
     map.get(s).map_or_else(|| s.to_string(), |k| t(k))
 }
-pub fn fonts(ctx: &Context) {
-    let mut defs = FontDefinitions::default();
-    let folder =
-        std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_default()).join("Fonts");
-    for (key, file, scale, index) in [
-        ("latin", "segoeui.ttf", 1.0, 0),
-        ("latinbold", "seguisb.ttf", 1.0, 0),
-        ("han", "msyh.ttc", 1.0, 1),
-        ("hanbold", "msyhbd.ttc", 1.0, 1),
-        ("hangul", "malgun.ttf", 1.0, 0),
-        ("symbol", "seguisym.ttf", 1.0, 0),
-    ] {
-        if let Ok(bytes) = std::fs::read(folder.join(file)) {
-            let mut f = FontData::from_owned(bytes);
-            f.index = index;
-            f.tweak.scale = scale;
-            defs.font_data.insert(key.into(), f.into());
-        }
-    }
-    let default = defs.families[&FontFamily::Proportional].clone();
-    for (f, keys) in [
-        (
-            FontFamily::Proportional,
-            ["latin", "han", "hangul", "symbol"],
-        ),
-        (
-            FontFamily::Name("bold".into()),
-            ["latinbold", "hanbold", "hangul", "symbol"],
-        ),
-    ] {
-        let mut names: Vec<String> = keys
-            .iter()
-            .filter(|k| defs.font_data.contains_key(**k))
-            .map(|s| s.to_string())
-            .collect();
-        names.extend(default.clone());
-        defs.families.insert(f, names);
-    }
-    ctx.set_fonts(defs);
-    ctx.style_mut(|s| {
-        s.visuals = Visuals::dark();
-        s.visuals.widgets.inactive.bg_fill = gray(36);
-        s.visuals.widgets.hovered.bg_fill = gray(52);
-        s.visuals.widgets.active.bg_fill = gray(63);
-        s.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, gray(56));
-        s.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, gray(89));
-        s.visuals.selection.bg_fill = gray(74);
-        s.visuals.selection.stroke = Stroke::new(1.0_f32, gray(240));
-        s.visuals.extreme_bg_color = gray(21);
-        s.visuals.window_fill = gray(31);
-        s.spacing.scroll.bar_width = 5.;
-        s.spacing.item_spacing = vec2(6., 6.);
-        s.spacing.interact_size.y = 24.;
-        s.animation_time = 0.14;
-    });
-}
 pub fn font(size: f32, bold: bool) -> FontId {
     FontId::new(
         size,
@@ -177,11 +121,11 @@ pub fn panel(p: &Painter, r: Rect, round: u8, fill: Color32, border: u8) {
 }
 pub fn shadow(p: &Painter, r: Rect, round: u8, blur: u8) {
     p.add(
-        epaint::Shadow {
+        Shadow {
             offset: [0, 24],
             blur,
             spread: 0,
-            color: Color32::from_black_alpha(165),
+            color: Color32::from_black_alpha([50, 118, 61, 121][crate::theme::index()]),
         }
         .as_shape(r, CornerRadius::same(round)),
     );
@@ -195,12 +139,17 @@ pub fn check(p: &Painter, c: Pos2, on: bool, mixed: bool) {
         if on || mixed { BLUE } else { gray(30) },
         if on || mixed { 20 } else { 84 },
     );
+    let paint = p.literal();
+    let p = &paint;
     if mixed {
-        p.line_segment([c - vec2(4., 0.), c + vec2(4., 0.)], (1.7, Color32::WHITE));
+        p.line_segment(
+            [c - vec2(4., 0.), c + vec2(4., 0.)],
+            (1.7, crate::theme::get().on),
+        );
     } else if on {
         p.add(Shape::line(
             vec![c + vec2(-4., 0.), c + vec2(-1., 3.), c + vec2(4., -3.)],
-            (1.7, Color32::WHITE),
+            (1.7, crate::theme::get().on),
         ));
     }
 }
@@ -213,19 +162,20 @@ pub fn primary(ui: &mut Ui, r: Rect, id: &str, label: &str, enabled: bool) -> bo
         _ => BLUE,
     };
     panel(ui.painter(), r, 9, color, 20);
-    center_text(
-        ui.painter(),
+    let palette = crate::theme::get();
+    ui.painter().literal().text(
         r.center(),
+        Align2::CENTER_CENTER,
         label,
-        13.,
-        true,
-        if enabled { 255 } else { 120 },
+        font(13., true),
+        if enabled { palette.on } else { palette.sub },
     );
     resp.is_some_and(|r| button_activated(&r))
 }
 pub fn clip_text(p: &Painter, r: Rect, label: &str, size: f32, bold: bool, ink: Color32) {
-    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font(size, bold), ink);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width().max(1.));
+    let mut job =
+        crate::scene::text::LayoutJob::simple_singleline(label.to_owned(), font(size, bold), ink);
+    job.wrap = crate::scene::text::TextWrapping::truncate_at_width(r.width().max(1.));
     let g = p.layout_job(job);
     p.with_clip_rect(r.intersect(p.clip_rect())).galley(
         r.left_center() - vec2(0., g.size().y * 0.5),
@@ -248,7 +198,7 @@ pub fn button_pressed(resp: &Response) -> bool {
         && inside_button(resp)
 }
 pub fn button_activated(resp: &Response) -> bool {
-    // egui can still classify a short drag just past an edge as a click.
+    // the scene can still classify a short drag just past an edge as a click.
     // A keyboard or accessibility activation has no pointer to check.
     resp.enabled()
         && resp.clicked()
@@ -307,7 +257,7 @@ impl Icons {
                     key.clone(),
                     ctx.load_texture(
                         key,
-                        ColorImage::from_rgba_premultiplied([64, 64], img.data()),
+                        ColorImage::from_device_rgba([64, 64], img.data()),
                         TextureOptions::LINEAR,
                     ),
                 );
@@ -333,15 +283,17 @@ impl Icons {
                 tex.id(),
                 at(c, size, size),
                 rect(0., 0., 1., 1.),
-                gray(tint),
+                gray(tint.min(254)),
             );
         }
     }
 }
 pub fn bubble(p: &Painter, r: Rect, edge: usize, pos: f32) {
-    shadow(p, r, 16, 56);
-    let bg = Color32::from_rgba_unmultiplied(26, 26, 26, 245);
-    panel(p, r, 16, bg, 36);
+    let rad = crate::theme::radius();
+    shadow(p, r, rad, 56);
+    let colors = crate::theme::get();
+    p.literal()
+        .rect(r, rad, colors.bg, (1., colors.line), StrokeKind::Inside);
     let (origin, v, d) = match edge {
         1 => (
             pos2(r.right() - 0.5, pos.clamp(r.top() + 64., r.bottom() - 64.)),
@@ -359,26 +311,21 @@ pub fn bubble(p: &Painter, r: Rect, edge: usize, pos: f32) {
             vec2(-1., 0.),
         ),
     };
-    let mut mesh = Mesh::default();
-    let mut path = vec![];
-    for i in 0..=44 {
-        let s = (i as f32 - 22.) / 22.;
-        let t = s.abs();
-        let a = 1. - t;
-        let off = (3. * a * a * t * 14.28 + 3. * a * t * t * 22.68 + t * t * t * 42.) * s.signum();
-        let point = origin + v * off;
-        let point2 = point + d * 16. * (a * a * a + 3. * a * a * t);
-        path.push(point2);
-        mesh.colored_vertex(point - d, gray(26));
-        mesh.colored_vertex(point2, gray(26));
-        if i > 0 {
-            let n = i * 2;
-            mesh.add_triangle(n - 2, n - 1, n);
-            mesh.add_triangle(n, n - 1, n + 1);
-        }
-    }
-    p.add(Shape::mesh(mesh));
-    p.add(Shape::line(path, Stroke::new(1.0_f32, white(36))));
+    let tip = origin + d * 10.;
+    let edge_points = vec![
+        origin - v * 10.,
+        tip - d - v,
+        tip,
+        tip - d + v,
+        origin + v * 10.,
+    ];
+    let ink = p.literal();
+    ink.add(Shape::convex_polygon(
+        edge_points.clone(),
+        colors.bg,
+        Stroke::NONE,
+    ));
+    ink.add(Shape::line(edge_points, (1., colors.line)));
 }
 #[cfg(test)]
 mod tests {
@@ -416,7 +363,7 @@ mod tests {
         assert_eq!(frame(middle, None), (true, false));
         assert_eq!(frame(middle, Some(false)), (false, true));
         assert_eq!(frame(middle, None), (false, false));
-        // A two-point drag does not exceed egui's usual click threshold.
+        // A two-point drag does not exceed the scene's usual click threshold.
         let edge = bounds.right_center();
         let step = vec2(1., 0.);
         assert_eq!(frame(edge - step, Some(true)), (true, false));
